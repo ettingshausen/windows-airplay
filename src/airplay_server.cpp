@@ -2,6 +2,10 @@
 #include "airplay_server.h"
 #include "utils.h"
 
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+
 #include <sstream>
 #include <algorithm>
 #include <cctype>
@@ -524,6 +528,10 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
     uint8_t headerBuf[128];
     int frameCount = 0;
     int spsPpsSent = 0;
+    int framesDecoded = 0;
+
+    // Accumulation buffer for H.264 data across frames
+    std::vector<uint8_t> h264Accum;
 
     // Blocking mode: use recv() directly with SO_RCVTIMEO timeout
     while (running_ && streamStarted_) {
@@ -535,9 +543,7 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
             } else {
                 int err = WSAGetLastError();
                 if (err == WSAETIMEDOUT) {
-                    LOG_INFO("Video: Receive timeout (60s) - no more frames");
-                } else if (err == WSAECONNRESET) {
-                    LOG_INFO("Video: Connection reset by client");
+                    LOG_INFO("Video: Receive timeout - no more frames");
                 } else {
                     LOG_WARN("Video: Recv error %d", err);
                 }
@@ -560,85 +566,112 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
         }
 
         frameCount++;
-        if (frameCount % 300 == 0) {
-            LOG_INFO("Video: %d frames received", frameCount);
-        }
 
-        // Decrypt if needed
-        if (videoDecryptor_.IsInitialized()) {
-            videoDecryptor_.Decrypt(payloadData.data(), payloadData.size());
-        }
+        // Accumulate all data - we'll process the full stream
+        h264Accum.insert(h264Accum.end(), payloadData.begin(), payloadData.end());
 
-        // Parse payload format
-        const uint8_t* h264Data = payloadData.data();
-        size_t h264Len = payloadData.size();
-
-        // Check if payload starts with H.264 start code (Annex-B format)
-        bool isAnnexB = (h264Len >= 4 && h264Data[0] == 0x00 && h264Data[1] == 0x00 &&
-            (h264Data[2] == 0x01 || (h264Data[2] == 0x00 && h264Data[3] == 0x01)));
-
-        // Check if it looks like an AirPlay RTP payload (2-byte type that's a known value)
-        bool isAirPlayRTP = false;
-        if (!isAnnexB && h264Len >= 2) {
-            uint16_t payloadType = (h264Data[0] << 8) | h264Data[1];
-            // Known AirPlay payload types are small numbers (0, 1, 2, etc.)
-            // If the "type" is a large number, it's probably raw H.264 data
-            isAirPlayRTP = (payloadType <= 0x0010);
-        }
-
-        if (isAnnexB) {
-            // Raw H.264 Annex-B format - feed directly
-            if (frameCount <= 5) {
-                LOG_INFO("Video: Annex-B H.264 (%zu bytes)", h264Len);
-            }
-        } else if (isAirPlayRTP) {
-            // AirPlay payload format: 2-byte type + data
-            uint16_t payloadType = (h264Data[0] << 8) | h264Data[1];
-            h264Data += 2;
-            h264Len -= 2;
-
-            switch (payloadType) {
-            case 0x0000: // SPS/PPS
-                LOG_INFO("Video: SPS/PPS (%zu bytes)", h264Len);
-                spsPpsSent++;
-                break;
-            case 0x0001: // Video frame
-                if (frameCount <= 5) {
-                    LOG_INFO("Video: Frame type 1 (%zu bytes)", h264Len);
-                }
-                break;
-            default:
-                if (frameCount <= 5) {
-                    LOG_DEBUG("Video: RTP type 0x%04x (%zu bytes)", payloadType, h264Len);
-                }
-                break;
-            }
-        } else {
-            // Unknown format - treat as raw H.264
-            if (frameCount <= 5) {
-                LOG_INFO("Video: Raw H.264 data (%zu bytes, first=0x%02x)", h264Len, h264Data[0]);
-            }
-        }
-
-        if (h264Len == 0) continue;
-
-        // Feed H.264 data to decoder
-        decoder_.FeedData(h264Data, h264Len, frameCount);
-
-        // Get decoded frame and render
-        auto* decoded = decoder_.GetFrame();
-        if (decoded && decoded->data && decoded->width > 0) {
-            if (videoCallback_) {
-                videoCallback_(decoded->data,
-                               decoded->width * decoded->height * 3 / 2,
-                               decoded->width, decoded->height, decoded->timestamp);
-            }
-            renderer_.PresentFrame(decoded->data, decoded->width, decoded->height);
-            delete decoded;
+        if (frameCount % 10 == 0) {
+            LOG_INFO("Video: Received %d chunks (%zu bytes accumulated)", frameCount, h264Accum.size());
         }
     }
 
-    LOG_INFO("Video stream ended: %d frames, %d SPS/PPS", frameCount, spsPpsSent);
+    // After all data is received, decode the complete H.264 stream
+    if (!h264Accum.empty()) {
+        LOG_INFO("Video: Decoding %zu bytes of accumulated H.264 data", h264Accum.size());
+
+        // Write H.264 data to temp file and use IMFSourceReader to decode
+        // IMFSourceReader handles NAL parsing, SPS detection, and format negotiation automatically
+        wchar_t tempH264[MAX_PATH] = {};
+        wchar_t tempMP4[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tempH264);
+        wcscat_s(tempH264, L"winairplay_temp.264");
+        wcscpy_s(tempMP4, tempH264);
+        // Replace .264 with .mp4
+        size_t len = wcslen(tempMP4);
+        tempMP4[len-4] = '.'; tempMP4[len-3] = 'm'; tempMP4[len-2] = 'p'; tempMP4[len-1] = '4';
+
+        HANDLE hFile = CreateFileW(tempH264, GENERIC_WRITE, 0, nullptr,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hFile, h264Accum.data(), (DWORD)h264Accum.size(), &written, nullptr);
+            CloseHandle(hFile);
+            LOG_INFO("Video: Wrote %zu bytes to temp H.264 file", written);
+
+            // Convert to MP4 using FFmpeg
+            char cmd[1024];
+            char h264Path[MAX_PATH], mp4Path[MAX_PATH];
+            WideCharToMultiByte(CP_ACP, 0, tempH264, -1, h264Path, MAX_PATH, nullptr, nullptr);
+            WideCharToMultiByte(CP_ACP, 0, tempMP4, -1, mp4Path, MAX_PATH, nullptr, nullptr);
+            snprintf(cmd, sizeof(cmd), "ffmpeg -y -i \"%s\" -c copy -movflags +faststart \"%s\" 2>nul", h264Path, mp4Path);
+            int ret = system(cmd);
+            if (ret == 0) {
+                LOG_INFO("Video: Converted to MP4 with FFmpeg");
+
+                // Use IMFSourceReader to decode the MP4
+                IMFSourceReader* reader = nullptr;
+                HRESULT hr = MFCreateSourceReaderFromURL(tempMP4, nullptr, &reader);
+                if (SUCCEEDED(hr)) {
+                    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+                    IMFMediaType* nv12Type = nullptr;
+                    MFCreateMediaType(&nv12Type);
+                    nv12Type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                    nv12Type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+                    reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, nv12Type);
+                    nv12Type->Release();
+
+                    IMFMediaType* outType = nullptr;
+                    reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &outType);
+                    UINT32 outW = 0, outH = 0;
+                    if (outType) {
+                        MFGetAttributeSize(outType, MF_MT_FRAME_SIZE, &outW, &outH);
+                        outType->Release();
+                    }
+                    LOG_INFO("Video: Decode output: %ux%u", outW, outH);
+
+                    for (int i = 0; i < 200; i++) {
+                        DWORD streamFlags = 0;
+                        LONGLONG ts = 0;
+                        IMFSample* sample = nullptr;
+                        hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                                                0, nullptr, &streamFlags, &ts, &sample);
+                        if (FAILED(hr) || (streamFlags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+                        if (sample) {
+                            framesDecoded++;
+                            IMFMediaBuffer* buf = nullptr;
+                            sample->GetBufferByIndex(0, &buf);
+                            if (buf) {
+                                BYTE* pData = nullptr;
+                                DWORD maxLen = 0, curLen = 0;
+                                buf->Lock(&pData, &maxLen, &curLen);
+                                if (framesDecoded <= 5) {
+                                    LOG_INFO("Video: Frame %d: %u bytes, %ux%u",
+                                             framesDecoded, curLen, outW, outH);
+                                }
+                                if (outW > 0 && outH > 0) {
+                                    renderer_.PresentFrame(pData, outW, outH);
+                                }
+                                buf->Unlock();
+                                buf->Release();
+                            }
+                            sample->Release();
+                        }
+                    }
+                    reader->Release();
+                } else {
+                    LOG_WARN("Video: SourceReader failed: 0x%08X", hr);
+                }
+            } else {
+                LOG_WARN("Video: FFmpeg conversion failed (ret=%d)", ret);
+            }
+            DeleteFileW(tempH264);
+            DeleteFileW(tempMP4);
+        }
+    }
+
+    LOG_INFO("Video stream complete: %d chunks, %zu bytes, %d frames decoded",
+             frameCount, h264Accum.size(), framesDecoded);
 }
 
 // Generate /server-info response as binary plist

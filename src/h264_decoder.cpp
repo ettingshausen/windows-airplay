@@ -70,17 +70,16 @@ bool H264Decoder::InitializeSoftwareDecoder() {
         return false;
     }
 
-    // Don't set output type yet - let decoder negotiate when it sees the first frame
-    // Just get the first available output type as reference
+    // Don't set output type yet - let decoder determine from SPS
+    // Get first available type just for reference
     hr = decoder_->GetOutputAvailableType(0, 0, &outputType_);
     if (FAILED(hr)) {
         LOG_WARN("Failed to get output type, will negotiate later: 0x%08X", hr);
     } else {
-        // Set the output type
-        hr = decoder_->SetOutputType(0, outputType_, 0);
-        if (FAILED(hr)) {
-            LOG_WARN("Failed to set output type, will negotiate later: 0x%08X", hr);
-        }
+        UINT32 w = 0, h = 0;
+        MFGetAttributeSize(outputType_, MF_MT_FRAME_SIZE, &w, &h);
+        LOG_INFO("H264: Default output type: %ux%u (will update from SPS)", w, h);
+        // Don't call SetOutputType - let decoder negotiate dynamically
     }
 
     // Send MFT_MESSAGE_NOTIFY_BEGIN_STREAMING
@@ -149,20 +148,117 @@ bool H264Decoder::FeedData(const uint8_t* data, size_t len, int64_t timestamp) {
 
     currentTimestamp_ = timestamp;
 
-    // Create a media sample
+    // Parse Annex-B format (00 00 00 01 start codes) into AVC format (length-prefixed NAL units)
+    // Media Foundation H.264 decoder requires AVC format
+    std::vector<uint8_t> avcData;
+
+    // Find all NAL unit boundaries
+    std::vector<size_t> nalStarts;
+    for (size_t i = 0; i < len - 3; i++) {
+        if (data[i] == 0x00 && data[i+1] == 0x00) {
+            if (data[i+2] == 0x01) {
+                nalStarts.push_back(i + 3);
+            } else if (i + 3 < len && data[i+2] == 0x00 && data[i+3] == 0x01) {
+                nalStarts.push_back(i + 4);
+                i++; // Skip extra zero
+            }
+        }
+    }
+
+    if (nalStarts.empty()) {
+        LOG_DEBUG("H264: No start codes found, feeding %zu bytes as-is", len);
+        avcData.assign(data, data + len);
+    } else {
+        LOG_INFO("H264: Found %zu NAL units in %zu bytes", nalStarts.size(), len);
+
+        // Extract SPS (type 7) and PPS (type 8) for sequence header
+        std::vector<uint8_t> spsPps;
+        for (size_t n = 0; n < nalStarts.size(); n++) {
+            size_t nalStart = nalStarts[n];
+            if (nalStart >= len) break;
+            uint8_t nalType = data[nalStart] & 0x1F;
+            if (nalType == 7 || nalType == 8) {
+                // SPS or PPS - add to sequence header in AVC format
+                size_t nalEnd = (n + 1 < nalStarts.size()) ? nalStarts[n + 1] : len;
+                // Trim start code prefix from end
+                while (nalEnd > nalStart + 1) {
+                    if (nalEnd >= 4 && data[nalEnd-4]==0 && data[nalEnd-3]==0 &&
+                        data[nalEnd-2]==0 && data[nalEnd-1]==1) { nalEnd -= 4; break; }
+                    if (nalEnd >= 3 && data[nalEnd-3]==0 && data[nalEnd-2]==0 &&
+                        data[nalEnd-1]==1) { nalEnd -= 3; break; }
+                    break;
+                }
+                size_t nalLen = nalEnd - nalStart;
+                if (nalLen > 0 && nalLen < len) {
+                    spsPps.push_back((uint8_t)((nalLen >> 24) & 0xFF));
+                    spsPps.push_back((uint8_t)((nalLen >> 16) & 0xFF));
+                    spsPps.push_back((uint8_t)((nalLen >> 8) & 0xFF));
+                    spsPps.push_back((uint8_t)(nalLen & 0xFF));
+                    spsPps.insert(spsPps.end(), data + nalStart, data + nalStart + nalLen);
+                }
+            }
+        }
+
+        // Set sequence header on input type if we found SPS/PPS
+        if (!spsPps.empty() && !sequenceHeaderSet_) {
+            LOG_INFO("H264: Setting sequence header (%zu bytes)", spsPps.size());
+            IMFMediaType* inType = nullptr;
+            if (SUCCEEDED(decoder_->GetInputCurrentType(0, &inType))) {
+                inType->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, spsPps.data(), (UINT32)spsPps.size());
+                decoder_->SetInputType(0, inType, 0);
+                inType->Release();
+                sequenceHeaderSet_ = true;
+            }
+        }
+
+        // Convert all NAL units to AVC format
+        for (size_t n = 0; n < nalStarts.size(); n++) {
+            size_t nalStart = nalStarts[n];
+            size_t nalEnd = (n + 1 < nalStarts.size()) ? nalStarts[n + 1] : len;
+
+            // Back up to find the actual end (before the next start code prefix)
+            while (nalEnd > nalStart && nalEnd > 0) {
+                if (nalEnd >= 4 && data[nalEnd-4] == 0x00 && data[nalEnd-3] == 0x00 &&
+                    data[nalEnd-2] == 0x00 && data[nalEnd-1] == 0x01) {
+                    nalEnd -= 4;
+                    break;
+                }
+                if (nalEnd >= 3 && data[nalEnd-3] == 0x00 && data[nalEnd-2] == 0x00 &&
+                    data[nalEnd-1] == 0x01) {
+                    nalEnd -= 3;
+                    break;
+                }
+                break;
+            }
+
+            size_t nalLen = nalEnd - nalStart;
+            if (nalLen == 0 || nalLen > len) continue;
+
+            // Write 4-byte big-endian length prefix
+            avcData.push_back((uint8_t)((nalLen >> 24) & 0xFF));
+            avcData.push_back((uint8_t)((nalLen >> 16) & 0xFF));
+            avcData.push_back((uint8_t)((nalLen >> 8) & 0xFF));
+            avcData.push_back((uint8_t)(nalLen & 0xFF));
+
+            // Write NAL unit data
+            avcData.insert(avcData.end(), data + nalStart, data + nalStart + nalLen);
+        }
+    }
+
+    if (avcData.empty()) return false;
+
+    // Create a media sample with AVC-formatted data
     IMFSample* sample = nullptr;
     HRESULT hr = MFCreateSample(&sample);
     if (FAILED(hr)) return false;
 
-    // Create a media buffer
     IMFMediaBuffer* buffer = nullptr;
-    hr = MFCreateMemoryBuffer((DWORD)len, &buffer);
+    hr = MFCreateMemoryBuffer((DWORD)avcData.size(), &buffer);
     if (FAILED(hr)) {
         sample->Release();
         return false;
     }
 
-    // Copy data into buffer
     BYTE* pBuffer = nullptr;
     DWORD cbMaxLength = 0, cbCurrentLength = 0;
     hr = buffer->Lock(&pBuffer, &cbMaxLength, &cbCurrentLength);
@@ -172,15 +268,14 @@ bool H264Decoder::FeedData(const uint8_t* data, size_t len, int64_t timestamp) {
         return false;
     }
 
-    memcpy(pBuffer, data, len);
+    memcpy(pBuffer, avcData.data(), avcData.size());
     buffer->Unlock();
-    buffer->SetCurrentLength((DWORD)len);
+    buffer->SetCurrentLength((DWORD)avcData.size());
 
     // Set sample time
-    sample->SetSampleTime(timestamp * 100); // Convert to 100ns units
+    sample->SetSampleTime(timestamp * 333333); // Convert frame count to 100ns units
     sample->SetSampleDuration(333333); // ~30fps
 
-    // Add buffer to sample
     sample->AddBuffer(buffer);
     buffer->Release();
 
@@ -189,9 +284,8 @@ bool H264Decoder::FeedData(const uint8_t* data, size_t len, int64_t timestamp) {
     sample->Release();
 
     if (FAILED(hr)) {
-        // MFT might need more data or need output to be drained
+        LOG_WARN("H264: ProcessInput failed: 0x%08X", hr);
         if (hr == MF_E_NOTACCEPTING) {
-            // Drain output first
             ProcessOutput();
             return false;
         }
@@ -233,6 +327,30 @@ HRESULT H264Decoder::ProcessOutput() {
 
     DWORD processStatus = 0;
     hr = decoder_->ProcessOutput(0, 1, &outputData, &processStatus);
+
+    if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) {
+        // Decoder hasn't negotiated output type yet - get it from the decoder
+        LOG_INFO("H264: Output type not set, negotiating...");
+        IMFMediaType* newOutType = nullptr;
+        HRESULT hr2 = decoder_->GetOutputAvailableType(0, 0, &newOutType);
+        if (SUCCEEDED(hr2)) {
+            hr2 = decoder_->SetOutputType(0, newOutType, 0);
+            UINT32 w = 0, h = 0;
+            MFGetAttributeSize(newOutType, MF_MT_FRAME_SIZE, &w, &h);
+            LOG_INFO("H264: Negotiated output type: %ux%u", w, h);
+            if (outputType_) outputType_->Release();
+            outputType_ = newOutType;
+
+            // Retry ProcessOutput
+            outBuffer->Release();
+            outputSample->Release();
+            MFCreateSample(&outputSample);
+            MFCreateMemoryBuffer(bufferSize, &outBuffer);
+            outputSample->AddBuffer(outBuffer);
+            outputData.pSample = outputSample;
+            hr = decoder_->ProcessOutput(0, 1, &outputData, &processStatus);
+        }
+    }
 
     if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
         outBuffer->Release();

@@ -68,6 +68,7 @@ private:
     IMFMediaType* outputType_ = nullptr;
     bool initialized_ = false;
     bool hardwareMode_ = false;
+    bool sequenceHeaderSet_ = false;
     std::mutex mutex_;
     std::queue<DecodedFrame*> outputQueue_;
     int64_t currentTimestamp_ = 0;

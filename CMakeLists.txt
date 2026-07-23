@@ -57,6 +57,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     windowscodecs   # Windows Imaging Component
     winmm           # Windows Multimedia (WASAPI timing)
     d3dcompiler     # D3D shader compilation
+    mfreadwrite     # Media Foundation SourceReader
 )
 
 # Compiler options
