@@ -1,0 +1,80 @@
+cmake_minimum_required(VERSION 3.20)
+project(WinAirplay VERSION 1.0.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 11)
+
+# Sources
+set(SOURCES
+    src/main.cpp
+    src/airplay_server.cpp
+    src/mdns_advertiser.cpp
+    src/fairplay.cpp
+    src/crypto.cpp
+    src/h264_decoder.cpp
+    src/d3d_renderer.cpp
+    src/audio_output.cpp
+)
+
+set(HEADERS
+    src/airplay_server.h
+    src/mdns_advertiser.h
+    src/fairplay.h
+    src/crypto.h
+    src/h264_decoder.h
+    src/d3d_renderer.h
+    src/audio_output.h
+    src/utils.h
+)
+
+add_executable(${PROJECT_NAME} WIN32 ${SOURCES} ${HEADERS})
+
+# Include paths
+target_include_directories(${PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mdns
+)
+
+# Windows libraries
+target_link_libraries(${PROJECT_NAME} PRIVATE
+    ws2_32          # Winsock2
+    iphlpapi        # GetAdaptersInfo (for MAC address)
+    bcrypt          # Windows CNG (AES)
+    mf              # Media Foundation
+    mfplat          # Media Foundation Platform
+    mfreadwrite     # Media Foundation ReadWrite
+    mfuuid          # Media Foundation UUIDs
+    shlwapi         # Shell lightweight
+    d3d11           # Direct3D 11
+    dxgi            # DXGI
+    windowscodecs   # Windows Imaging Component
+    winmm           # Windows Multimedia (WASAPI timing)
+    d3dcompiler     # D3D shader compilation
+)
+
+# Compiler options
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _WIN32_WINNT=0x0A00
+    UNICODE
+    _UNICODE
+    _CRT_SECURE_NO_WARNINGS
+    _WINSOCK_DEPRECATED_NO_WARNINGS
+)
+
+if(MSVC)
+    target_compile_options(${PROJECT_NAME} PRIVATE /W3 /utf-8)
+    # Link runtime statically for portable builds
+    set_property(TARGET ${PROJECT_NAME} PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+endif()
+
+# Manifest for DPI awareness and common controls
+if(MSVC)
+    target_link_options(${PROJECT_NAME} PRIVATE
+        /MANIFEST:EMBED
+        /MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest
+    )
+endif()
