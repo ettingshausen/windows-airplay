@@ -75,12 +75,12 @@ AirplayServer::RTSPRequest AirplayServer::ParseRTSPRequest(const std::string& ra
     }
 
     // Body (remaining content after headers)
-    std::string remaining;
-    while (std::getline(stream, line)) {
-        remaining += line + "\n";
+    // IMPORTANT: Don't use getline for body - binary data may contain \n bytes
+    // Find the header/body boundary in the raw request
+    size_t bodyStart = raw.find("\r\n\r\n");
+    if (bodyStart != std::string::npos) {
+        req.body = raw.substr(bodyStart + 4);
     }
-    req.body = remaining;
-
     return req;
 }
 
@@ -260,8 +260,8 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
 
         // Parse and handle
         auto req = ParseRTSPRequest(fullRequest);
-        LOG_INFO("RTSP: %s %s (CSeq=%d, body=%zu bytes, content-length=%d)",
-                 req.method.c_str(), req.uri.c_str(), req.cseq, req.body.size(), contentLength);
+        LOG_INFO("RTSP: %s %s (CSeq=%d, body=%zu bytes)",
+                 req.method.c_str(), req.uri.c_str(), req.cseq, req.body.size());
 
         // Check for fp-setup (binary data in POST body)
         if (req.method == "POST" && req.uri == "/fp-setup") {
