@@ -319,10 +319,21 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
             LOG_INFO("RTSP: Sent %d bytes response to client", sent);
         }
 
-        // After SETUP + RECORD, the video stream starts on the same connection
-        if (req.method == "RECORD" || streamStarted_) {
-            // Video data starts flowing after RECORD
-            // Read video frames from the connection
+        // After RECORD, immediately enter video stream processing
+        if (req.method == "RECORD") {
+            LOG_INFO("RECORD received - switching to video stream mode");
+            streamStarted_ = true;
+
+            // Brief delay to ensure client received RECORD response
+            Sleep(50);
+
+            // Process video stream on the same connection
+            ProcessVideoStream(clientSock);
+            break;
+        }
+
+        // Handle stream started by other means
+        if (streamStarted_) {
             ProcessVideoStream(clientSock);
             break;
         }
@@ -460,8 +471,7 @@ std::string AirplayServer::HandleAnnounce(const std::map<std::string, std::strin
 
 std::string AirplayServer::HandleRecord(const std::map<std::string, std::string>& headers,
                                          int cseq, const std::string& session) {
-    LOG_INFO("RECORD - stream starting");
-    streamStarted_ = true;
+    LOG_INFO("RECORD - preparing to start stream");
 
     std::map<std::string, std::string> extra;
     extra["Audio-Latency"] = "0";

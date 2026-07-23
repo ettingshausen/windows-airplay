@@ -84,3 +84,16 @@ if(MSVC)
         /MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest
     )
 endif()
+
+# Standalone decoder test
+add_executable(test_decoder src/test_decoder.cpp)
+target_include_directories(test_decoder PRIVATE src)
+target_compile_definitions(test_decoder PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(test_decoder PRIVATE mf mfplat mfuuid d3d11 dxgi)
+set_property(TARGET test_decoder PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+
+# SourceReader decode test
+add_executable(test_decode_sr src/test_decode_sr.cpp)
+target_compile_definitions(test_decode_sr PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(test_decode_sr PRIVATE mf mfplat mfreadwrite mfuuid)
+set_property(TARGET test_decode_sr PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
