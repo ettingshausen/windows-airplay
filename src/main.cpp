@@ -235,10 +235,35 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // Draw text
         SetTextColor(hdc, RGB(200, 200, 200));
         SetBkMode(hdc, TRANSPARENT);
-        RECT textRect = {20, 20, 600, 100};
-        DrawText(hdc, L"WinAirplay - Waiting for AirPlay connection...\r\n"
-                      L"Press F11 for fullscreen, ESC to minimize",
-                 -1, &textRect, DT_LEFT | DT_TOP);
+
+        // Title
+        HFONT hFont = CreateFont(28, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                                  0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HFONT hOldFont = (HFONT)SelectObject(hdc, hFont);
+        RECT titleRect = {30, 30, 800, 70};
+        DrawText(hdc, L"WinAirplay", -1, &titleRect, DT_LEFT | DT_TOP);
+
+        // Status
+        HFONT hFont2 = CreateFont(18, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                   0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        SelectObject(hdc, hFont2);
+        DeleteObject(hFont2);
+
+        SetTextColor(hdc, RGB(150, 200, 150));
+        RECT statusRect = {30, 80, 800, 110};
+        DrawText(hdc, L"Waiting for AirPlay connection...", -1, &statusRect, DT_LEFT | DT_TOP);
+
+        SetTextColor(hdc, RGB(180, 180, 180));
+        RECT ipRect = {30, 120, 800, 150};
+        std::wstring ipText = L"IP: 192.168.25.54  |  Port: 7000  |  F11 = Fullscreen  |  ESC = Minimize";
+        DrawText(hdc, ipText.c_str(), -1, &ipRect, DT_LEFT | DT_TOP);
+
+        SetTextColor(hdc, RGB(120, 120, 120));
+        RECT helpRect = {30, 160, 800, 190};
+        DrawText(hdc, L"On your Mac: System Settings > Displays > AirPlay > Select WinAirplay", -1, &helpRect, DT_LEFT | DT_TOP);
+
+        SelectObject(hdc, hOldFont);
+        DeleteObject(hFont);
         EndPaint(hwnd, &ps);
         return 0;
     }
