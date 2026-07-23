@@ -196,8 +196,8 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
     std::string session = "CAFEBABE";
     std::string buffer;
 
-    // Set receive timeout
-    struct timeval tv = {5, 0};
+    // Set receive timeout (longer for initial handshake)
+    struct timeval tv = {30, 0};
     setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
 
     while (running_) {
@@ -239,7 +239,8 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
 
         // Parse and handle
         auto req = ParseRTSPRequest(fullRequest);
-        LOG_DEBUG("RTSP: %s %s (CSeq=%d)", req.method.c_str(), req.uri.c_str(), req.cseq);
+        LOG_INFO("RTSP: %s %s (CSeq=%d, body=%zu bytes)",
+                 req.method.c_str(), req.uri.c_str(), req.cseq, req.body.size());
 
         // Check for fp-setup (binary data in POST body)
         if (req.method == "POST" && req.uri == "/fp-setup") {

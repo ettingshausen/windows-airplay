@@ -61,7 +61,7 @@ bool H264Decoder::InitializeSoftwareDecoder() {
 
     inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     inputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-    inputType->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // eAVEncH264VProfile_Base = 66
+    inputType->SetUINT32(MF_MT_MPEG2_PROFILE, 66); // Base profile
 
     hr = decoder_->SetInputType(0, inputType, 0);
     inputType->Release();
@@ -70,24 +70,16 @@ bool H264Decoder::InitializeSoftwareDecoder() {
         return false;
     }
 
-    // Set output type (NV12)
-    IMFMediaType* outType = nullptr;
-    hr = MFCreateMediaType(&outType);
-    if (FAILED(hr)) return false;
-
-    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-
-    hr = decoder_->SetOutputType(0, outType, 0);
-    if (SUCCEEDED(hr)) {
-        outputType_ = outType;
+    // Don't set output type yet - let decoder negotiate when it sees the first frame
+    // Just get the first available output type as reference
+    hr = decoder_->GetOutputAvailableType(0, 0, &outputType_);
+    if (FAILED(hr)) {
+        LOG_WARN("Failed to get output type, will negotiate later: 0x%08X", hr);
     } else {
-        // Let decoder choose output type
-        outType->Release();
-        hr = decoder_->GetOutputAvailableType(0, 0, &outputType_);
+        // Set the output type
+        hr = decoder_->SetOutputType(0, outputType_, 0);
         if (FAILED(hr)) {
-            LOG_ERROR("Failed to get output type: 0x%08X", hr);
-            return false;
+            LOG_WARN("Failed to set output type, will negotiate later: 0x%08X", hr);
         }
     }
 

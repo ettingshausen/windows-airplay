@@ -252,42 +252,70 @@ void MDNSAdvertiser::RunLoop() {
 
     int counter = 0;
     while (running_) {
-        // Send announcements
-        SendServiceAnnouncement(sock, config_, "_airplay._tcp", airplayInstance,
-                                config_.airplayPort, airplayTXT);
-        SendServiceAnnouncement(sock, config_, "_raop._tcp", raopInstance,
-                                config_.raopPort, raopTXT);
+        // Send announcements only on first iteration and every 60 seconds
+        if (counter == 0 || counter >= 60) {
+            SendServiceAnnouncement(sock, config_, "_airplay._tcp", airplayInstance,
+                                    config_.airplayPort, airplayTXT);
+            SendServiceAnnouncement(sock, config_, "_raop._tcp", raopInstance,
+                                    config_.raopPort, raopTXT);
 
-        if (counter == 0) {
-            LOG_INFO("mDNS: Sent initial announcements for '%s'", config_.deviceName.c_str());
+            if (counter == 0) {
+                LOG_INFO("mDNS: Sent initial announcements for '%s'", config_.deviceName.c_str());
+            }
+            counter = 1;
         }
 
-        // Wait 1 second, checking for queries
+        // Wait 1 second, consuming any incoming mDNS traffic
         struct timeval timeout = {1, 0};
         fd_set readfds;
         FD_ZERO(&readfds);
         FD_SET(sock, &readfds);
-        select(0, &readfds, nullptr, nullptr, &timeout); // nfds ignored on Windows
+        select(0, &readfds, nullptr, nullptr, &timeout);
 
-        // Read any incoming queries (consume and ignore for now)
-        if (FD_ISSET(sock, &readfds)) {
+        // Drain any pending mDNS packets (avoid buffering)
+        while (FD_ISSET(sock, &readfds)) {
             char queryBuf[2048];
             struct sockaddr_in from;
             int fromLen = sizeof(from);
             int n = recvfrom(sock, queryBuf, sizeof(queryBuf), 0,
                             (struct sockaddr*)&from, &fromLen);
+            if (n <= 0) break;
+
+            // Check if it's a query (QR bit = 0) for our services
             if (n > 12) {
-                // Check if it's a query (QR bit = 0)
                 uint16_t flags = ((uint8_t)queryBuf[2] << 8) | (uint8_t)queryBuf[3];
                 if ((flags & 0x8000) == 0) {
-                    // It's a query - re-announce
-                    SendServiceAnnouncement(sock, config_, "_airplay._tcp", airplayInstance,
-                                            config_.airplayPort, airplayTXT);
-                    SendServiceAnnouncement(sock, config_, "_raop._tcp", raopInstance,
-                                            config_.raopPort, raopTXT);
-                    LOG_DEBUG("mDNS: Re-announced on query from %s", inet_ntoa(from.sin_addr));
+                    // It's a query - check if it asks for our service types
+                    bool needsResponse = false;
+                    const char* body = queryBuf + 12;
+                    int bodyLen = n - 12;
+                    for (int i = 0; i < bodyLen - 12; i++) {
+                        if (memcmp(body + i, "_airplay._tcp", 13) == 0 ||
+                            memcmp(body + i, "_raop._tcp", 10) == 0) {
+                            needsResponse = true;
+                            break;
+                        }
+                    }
+
+                    if (needsResponse && from.sin_addr.s_addr != inet_addr(config_.localIP.c_str())) {
+                        // Only respond to queries NOT from ourselves
+                        SendServiceAnnouncement(sock, config_, "_airplay._tcp", airplayInstance,
+                                                config_.airplayPort, airplayTXT);
+                        SendServiceAnnouncement(sock, config_, "_raop._tcp", raopInstance,
+                                                config_.raopPort, raopTXT);
+                        LOG_DEBUG("mDNS: Responded to query from %s", inet_ntoa(from.sin_addr));
+                        counter = 0; // Reset periodic timer
+                        break; // Don't process more after responding
+                    }
                 }
             }
+
+            // Re-check select for more packets
+            timeout.tv_sec = 0;
+            timeout.tv_usec = 0;
+            FD_ZERO(&readfds);
+            FD_SET(sock, &readfds);
+            if (select(0, &readfds, nullptr, nullptr, &timeout) <= 0) break;
         }
 
         counter++;
