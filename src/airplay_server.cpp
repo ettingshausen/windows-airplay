@@ -379,30 +379,61 @@ std::string AirplayServer::HandleSetup(const std::map<std::string, std::string>&
     auto it = headers.find("cseq");
     int cseq = (it != headers.end()) ? std::stoi(it->second) : 0;
 
-    LOG_INFO("SETUP request");
+    LOG_INFO("SETUP request (%zu bytes body)", body.size());
 
-    // Parse body for AES keys (binary plist)
-    if (body.size() > 0) {
-        // Look for 'ekey' and 'eiv' in the binary plist body
-        // The body is a binary plist containing:
-        // - ekey: AES key (RSA encrypted)
-        // - eiv: AES initialization vector
+    // Parse body for AES keys
+    // macOS sends a binary plist or raw binary containing:
+    //   - ekey: 72 bytes of encrypted AES key (FairPlay encrypted)
+    //   - eiv: 16 bytes AES initialization vector
+    // For screen mirroring, the body may contain these as raw binary data
+    if (body.size() >= 88) {
+        // Try to find ekey (72 bytes) and eiv (16 bytes) in the body
+        // In binary plist, look for the key strings
+        size_t ekeyPos = body.find("ekey");
+        size_t eivPos = body.find("eiv");
 
-        // Simplified: scan for known patterns
-        // In a real implementation, we'd parse the binary plist properly
-        if (body.size() >= 32) {
-            // Try to extract AES key and IV from the binary data
-            // For the MVP, we use the keys from the RTSP body
-            memcpy(aesKey_, body.data(), std::min((size_t)16, body.size()));
-            if (body.size() >= 32) {
-                memcpy(aesIV_, body.data() + 16, 16);
+        if (ekeyPos != std::string::npos && eivPos != std::string::npos) {
+            LOG_INFO("SETUP: Found ekey at %zu, eiv at %zu", ekeyPos, eivPos);
+            // Extract from binary plist (simplified)
+            // The actual key data follows the key string in the plist
+            // For now, use FairPlay decrypt if available
+            if (fairplay_.IsComplete() && body.size() >= ekeyPos + 4 + 72) {
+                uint8_t decryptedKey[16] = {};
+                if (fairplay_.DecryptAESKey(
+                        (const uint8_t*)body.data() + ekeyPos + 4,
+                        decryptedKey)) {
+                    memcpy(aesKey_, decryptedKey, 16);
+                    LOG_INFO("SETUP: AES key decrypted via FairPlay");
+                }
             }
-
-            LOG_INFO("SETUP: Extracted AES key and IV");
-
-            // Initialize video decryptor
-            videoDecryptor_.Init(aesKey_, aesIV_);
+            // Extract IV
+            if (body.size() >= eivPos + 4 + 16) {
+                memcpy(aesIV_, body.data() + eivPos + 4, 16);
+                LOG_INFO("SETUP: AES IV extracted");
+            }
+        } else {
+            // Raw binary body - first 72 bytes = ekey, next 16 = eiv
+            LOG_INFO("SETUP: Raw binary body, extracting keys directly");
+            if (fairplay_.IsComplete()) {
+                uint8_t decryptedKey[16] = {};
+                if (fairplay_.DecryptAESKey((const uint8_t*)body.data(), decryptedKey)) {
+                    memcpy(aesKey_, decryptedKey, 16);
+                    LOG_INFO("SETUP: AES key decrypted via FairPlay");
+                }
+            }
+            if (body.size() >= 88) {
+                memcpy(aesIV_, body.data() + 72, 16);
+            }
         }
+
+        // Initialize video decryptor
+        videoDecryptor_.Init(aesKey_, aesIV_);
+        LOG_INFO("SETUP: Video decryptor initialized");
+    } else if (!body.empty()) {
+        LOG_WARN("SETUP: Body too small for keys (%zu bytes), using zero keys", body.size());
+        memset(aesKey_, 0, 16);
+        memset(aesIV_, 0, 16);
+        videoDecryptor_.Init(aesKey_, aesIV_);
     }
 
     std::map<std::string, std::string> extra;
@@ -472,60 +503,96 @@ std::string AirplayServer::HandleTeardown(const std::map<std::string, std::strin
 void AirplayServer::ProcessVideoStream(SOCKET sock) {
     LOG_INFO("Processing video stream...");
 
-    uint8_t headerBuf[2];
+    uint8_t headerBuf[128];
     int frameCount = 0;
+    int spsPpsSent = 0;
 
     while (running_ && streamStarted_) {
         // Read 2-byte length prefix (big-endian)
         int n = RecvExact(sock, headerBuf, 2);
-        if (n <= 0) break;
-
-        uint16_t frameLen = (headerBuf[0] << 8) | headerBuf[1];
-        if (frameLen == 0 || frameLen > 1024 * 1024) {
-            LOG_WARN("Invalid frame length: %d", frameLen);
+        if (n <= 0) {
+            LOG_INFO("Video: Connection closed (recv=%d)", n);
             break;
         }
 
-        // Read frame data
-        std::vector<uint8_t> frameData(frameLen);
-        n = RecvExact(sock, frameData.data(), frameLen);
-        if (n <= 0) break;
+        uint16_t payloadLen = (headerBuf[0] << 8) | headerBuf[1];
+        if (payloadLen == 0 || payloadLen > 4 * 1024 * 1024) {
+            LOG_WARN("Video: Invalid payload length: %d", payloadLen);
+            break;
+        }
+
+        // Read payload data
+        std::vector<uint8_t> payloadData(payloadLen);
+        n = RecvExact(sock, payloadData.data(), payloadLen);
+        if (n <= 0) {
+            LOG_INFO("Video: Connection closed during payload read");
+            break;
+        }
 
         frameCount++;
-        if (frameCount % 100 == 0) {
-            LOG_DEBUG("Video frames received: %d", frameCount);
+        if (frameCount % 300 == 0) {
+            LOG_INFO("Video: %d frames received", frameCount);
         }
 
         // Decrypt if needed
         if (videoDecryptor_.IsInitialized()) {
-            videoDecryptor_.Decrypt(frameData.data(), frameData.size());
+            videoDecryptor_.Decrypt(payloadData.data(), payloadData.size());
         }
 
-        // Parse as H.264 NAL unit
-        // The frame might contain:
-        // 1. SPS/PPS (NAL type 7/8)
-        // 2. IDR frame (NAL type 5)
-        // 3. Non-IDR frame (NAL type 1)
+        // The payload starts with a 2-byte payload type, followed by H.264 data
+        // Payload type 0x0000 = SPS/PPS, 0x0001 = video frame, etc.
+        // Or the payload might be raw H.264 NAL units (starting with 00 00 00 01)
+        const uint8_t* h264Data = payloadData.data();
+        size_t h264Len = payloadData.size();
 
-        // Feed to decoder
-        decoder_.FeedData(frameData.data(), frameData.size(), frameCount);
+        // Check if payload starts with known H.264 start code
+        if (h264Len >= 4 && h264Data[0] == 0x00 && h264Data[1] == 0x00 &&
+            h264Data[2] == 0x00 && h264Data[3] == 0x01) {
+            // Raw H.264 Annex-B format - feed directly to decoder
+        } else if (h264Len >= 2) {
+            // AirPlay payload format: 2-byte type + data
+            uint16_t payloadType = (h264Data[0] << 8) | h264Data[1];
+            h264Data += 2;
+            h264Len -= 2;
+
+            switch (payloadType) {
+            case 0x0000: // SPS/PPS
+                LOG_INFO("Video: SPS/PPS received (%zu bytes)", h264Len);
+                spsPpsSent++;
+                break;
+            case 0x0001: // Video frame (IDR or non-IDR)
+                break;
+            case 0x0002: // Timecode
+                break;
+            default:
+                if (frameCount <= 5) {
+                    LOG_DEBUG("Video: Payload type 0x%04x (%zu bytes)", payloadType, h264Len);
+                }
+                break;
+            }
+        }
+
+        if (h264Len == 0) continue;
+
+        // Feed H.264 data to decoder
+        decoder_.FeedData(h264Data, h264Len, frameCount);
 
         // Get decoded frame and render
         auto* decoded = decoder_.GetFrame();
         if (decoded && decoded->data) {
-            if (videoCallback_) {
-                videoCallback_(decoded->data, decoded->width * decoded->height * 3 / 2,
-                              decoded->width, decoded->height, decoded->timestamp);
+            if (decoded->width > 0 && decoded->height > 0) {
+                if (videoCallback_) {
+                    videoCallback_(decoded->data,
+                                   decoded->width * decoded->height * 3 / 2,
+                                   decoded->width, decoded->height, decoded->timestamp);
+                }
+                renderer_.PresentFrame(decoded->data, decoded->width, decoded->height);
             }
-
-            // Render to screen
-            renderer_.PresentFrame(decoded->data, decoded->width, decoded->height);
-
             delete decoded;
         }
     }
 
-    LOG_INFO("Video stream ended after %d frames", frameCount);
+    LOG_INFO("Video stream ended after %d frames (SPS/PPS: %d)", frameCount, spsPpsSent);
 }
 
 // Generate /server-info response as binary plist
