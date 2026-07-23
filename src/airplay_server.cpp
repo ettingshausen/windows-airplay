@@ -196,17 +196,38 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
     std::string session = "CAFEBABE";
     std::string buffer;
 
-    // Set receive timeout (longer for initial handshake)
-    struct timeval tv = {30, 0};
-    setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    // Use non-blocking socket with select() for more reliable timeout handling
+    SetNonBlocking(clientSock, true);
 
     while (running_) {
+        // Wait for data with select()
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(clientSock, &readfds);
+        struct timeval tv = {10, 0}; // 10 second timeout per request
+
+        int selRet = select(0, &readfds, nullptr, nullptr, &tv);
+        if (selRet <= 0) {
+            if (selRet == 0) {
+                LOG_INFO("Request timeout (10s)");
+            } else {
+                LOG_WARN("Select error: %d", WSAGetLastError());
+            }
+            break;
+        }
+
+        if (!FD_ISSET(clientSock, &readfds)) continue;
+
         // Read data
         char buf[8192];
         int bytesRead = recv(clientSock, buf, sizeof(buf), 0);
         if (bytesRead <= 0) {
             if (bytesRead == 0) {
                 LOG_INFO("Client disconnected");
+            } else {
+                int err = WSAGetLastError();
+                if (err == WSAEWOULDBLOCK) continue; // No data yet, loop again
+                LOG_WARN("Recv error: %d", err);
             }
             break;
         }
@@ -239,8 +260,8 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
 
         // Parse and handle
         auto req = ParseRTSPRequest(fullRequest);
-        LOG_INFO("RTSP: %s %s (CSeq=%d, body=%zu bytes)",
-                 req.method.c_str(), req.uri.c_str(), req.cseq, req.body.size());
+        LOG_INFO("RTSP: %s %s (CSeq=%d, body=%zu bytes, content-length=%d)",
+                 req.method.c_str(), req.uri.c_str(), req.cseq, req.body.size(), contentLength);
 
         // Check for fp-setup (binary data in POST body)
         if (req.method == "POST" && req.uri == "/fp-setup") {
@@ -248,6 +269,17 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
             if (!response.empty()) {
                 send(clientSock, response.c_str(), (int)response.size(), 0);
             }
+            continue;
+        }
+
+        // Handle GET /server-info (macOS queries capabilities first)
+        if (req.method == "GET" && req.uri == "/server-info") {
+            std::string plist = GenerateServerInfoPlist();
+            std::map<std::string, std::string> extra;
+            extra["Content-Type"] = "application/octet-stream";
+            std::string resp = BuildRTSPResponse(200, req.cseq, session, extra, plist);
+            send(clientSock, resp.c_str(), (int)resp.size(), 0);
+            LOG_INFO("RTSP: Sent /server-info response");
             continue;
         }
 
@@ -279,7 +311,12 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
 
         // Fix CSeq in response
         if (!response.empty()) {
-            send(clientSock, response.c_str(), (int)response.size(), 0);
+            int sent = send(clientSock, response.c_str(), (int)response.size(), 0);
+            if (sent < 0) {
+                LOG_ERROR("Send failed: %d", WSAGetLastError());
+                break;
+            }
+            LOG_INFO("RTSP: Sent %d bytes response to client", sent);
         }
 
         // After SETUP + RECORD, the video stream starts on the same connection
@@ -489,4 +526,83 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
     }
 
     LOG_INFO("Video stream ended after %d frames", frameCount);
+}
+
+// Generate /server-info response as binary plist
+// This is what macOS queries first to learn about the receiver's capabilities
+std::string AirplayServer::GenerateServerInfoPlist() {
+    // Binary plist format for server-info response
+    // Based on Apple TV's actual server-info response
+    static const uint8_t bplist[] = {
+        // Magic: "bplist00"
+        0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30,
+        // Objects (simplified minimal plist)
+        0xd3, // Dict with 14 entries
+        0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04,
+        0x00, 0x05, 0x00, 0x06, 0x00, 0x07, 0x00, 0x08,
+        0x00, 0x09, 0x00, 0x0a, 0x00, 0x0b, 0x00, 0x0c,
+        0x00, 0x0d, 0x00, 0x0e,
+        // String objects (offsets relative to start of object table)
+        // Key-value pairs will be encoded as string objects
+        0x5c, 0x0f, // model
+        0x41, 0x70, 0x70, 0x6c, 0x65, 0x54, 0x56, 0x33, 0x2c, 0x32, // "AppleTV3,2"
+        0x5c, 0x19, // sourceVersion
+        0x32, 0x32, 0x30, 0x2e, 0x36, 0x38, // "220.68"
+        0x5c, 0x23, // deviceID
+        0x38, 0x43, 0x3a, 0x45, 0x39, 0x3a, 0x45, 0x45, 0x3a, 0x42,
+        0x34, 0x3a, 0x31, 0x35, 0x3a, 0x35, 0x33, // MAC address
+        0x5c, 0x34, // features
+        0x00, 0x5a, 0x7f, 0xff, 0xf7, // 0x5A7FFFF7 (int64)
+        0x5c, 0x39, // name
+        0x57, 0x69, 0x6e, 0x41, 0x69, 0x72, 0x70, 0x6c, 0x61, 0x79, // "WinAirplay"
+        0x5c, 0x43, // statusFlags
+        0x04, // 4
+        0x5c, 0x44, // pi (UUID)
+        0x32, 0x65, 0x33, 0x38, 0x38, 0x30, 0x30, 0x36,
+        0x2d, 0x31, 0x33, 0x62, 0x61, 0x2d, 0x34, 0x30,
+        0x34, 0x31, 0x2d, 0x39, 0x61, 0x36, 0x37, 0x2d,
+        0x32, 0x35, 0x64, 0x64, 0x34, 0x61, 0x34, 0x33,
+        0x64, 0x35, 0x33, 0x36, // "2e388006-13ba-4041-9a67-25dd4a43d536"
+        0x5c, 0x65, // vv
+        0x02, // 2
+    };
+
+    // Use a simpler XML plist approach for compatibility
+    // Most AirPlay implementations accept XML plist
+    std::string plist;
+    plist += "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    plist += "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ";
+    plist += "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n";
+    plist += "<plist version=\"1.0\">\n<dict>\n";
+
+    auto addStr = [&](const char* key, const std::string& val) {
+        plist += "  <key>";
+        plist += key;
+        plist += "</key>\n  <string>";
+        plist += val;
+        plist += "</string>\n";
+    };
+    auto addInt = [&](const char* key, int val) {
+        plist += "  <key>";
+        plist += key;
+        plist += "</key>\n  <integer>";
+        plist += std::to_string(val);
+        plist += "</integer>\n";
+    };
+
+    // Get our MAC address (remove colons for some fields)
+    std::string mac = "8C:E9:EE:B4:15:53"; // Will be set dynamically
+
+    addStr("model", "AppleTV3,2");
+    addStr("sourceVersion", "220.68");
+    addStr("deviceID", mac);
+    addStr("name", "WinAirplay");
+    addStr("pi", "2e388006-13ba-4041-9a67-25dd4a43d536");
+    addStr("psi", "2e388006-13ba-4041-9a67-25dd4a43d536");
+    addInt("features", 0x5A7FFFF7);
+    addInt("statusFlags", 0x4);
+    addInt("vv", 2);
+
+    plist += "</dict>\n</plist>\n";
+    return plist;
 }

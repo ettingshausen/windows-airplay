@@ -1,37 +1,40 @@
-// fairplay.h - FairPlay handshake implementation (stub using pre-recorded responses)
+// fairplay.h - FairPlay handshake implementation
+// Based on UxPlay's fairplay_playfair.c
 #pragma once
 #include <windows.h>
 #include <stdint.h>
 #include <vector>
 
-// FairPlay handshake phase
 enum class FPPhase {
     None,
-    Phase1,     // Mode query
+    Phase1,     // Mode query / setup
     Phase2,     // Key exchange
     Phase3,     // Key confirmation
     Complete
 };
 
-// FairPlay context for handling fp-setup requests
 class FairPlayContext {
 public:
     FairPlayContext() = default;
 
     // Process a FairPlay setup request, returns response data
-    // Returns empty vector on error
     std::vector<uint8_t> ProcessSetup(const uint8_t* data, size_t len);
 
-    // Is handshake complete?
     bool IsComplete() const { return phase_ == FPPhase::Complete; }
-
-    // Get the session key after handshake (for AES key decryption)
-    const uint8_t* GetSessionKey() const { return sessionKey_; }
-
     FPPhase GetPhase() const { return phase_; }
+
+    // Get the stored key message (164 bytes from phase 3 handshake)
+    const uint8_t* GetKeyMessage() const { return keyMsg_; }
+    uint32_t GetKeyMessageLen() const { return keyMsgLen_; }
+
+    // Decrypt the AES key from the SETUP body
+    // input: 72 bytes of encrypted key data from RTSP SETUP
+    // output: 16 bytes AES key
+    bool DecryptAESKey(const uint8_t input[72], uint8_t output[16]);
 
 private:
     FPPhase phase_ = FPPhase::None;
-    uint8_t sessionKey_[16] = {};
+    uint8_t keyMsg_[164] = {};
+    uint32_t keyMsgLen_ = 0;
     int phaseCount_ = 0;
 };

@@ -65,6 +65,9 @@ private:
                                int cseq, const std::string& session);
     std::string HandleFPSetup(const std::string& body, int cseq);
 
+    // Generate /server-info response (binary plist)
+    std::string GenerateServerInfoPlist();
+
     // Video stream processing
     void ProcessVideoStream(SOCKET sock);
 
