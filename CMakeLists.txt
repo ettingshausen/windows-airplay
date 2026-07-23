@@ -15,6 +15,11 @@ set(SOURCES
     src/h264_decoder.cpp
     src/d3d_renderer.cpp
     src/audio_output.cpp
+    third_party/playfair/playfair.c
+    third_party/playfair/hand_garble.c
+    third_party/playfair/modified_md5.c
+    third_party/playfair/omg_hax.c
+    third_party/playfair/sap_hash.c
 )
 
 set(HEADERS
@@ -34,6 +39,7 @@ add_executable(${PROJECT_NAME} WIN32 ${SOURCES} ${HEADERS})
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mdns
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/playfair
 )
 
 # Windows libraries

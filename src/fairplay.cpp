@@ -5,6 +5,10 @@
 #include "fairplay.h"
 #include "utils.h"
 
+extern "C" {
+#include "playfair.h"
+}
+
 // Pre-recorded FairPlay Phase 1 responses (142 bytes each, one per mode 0-3)
 // These are Apple-signed public key responses extracted from Apple TV firmware.
 static const uint8_t kReplyMessage[4][142] = {
@@ -128,21 +132,17 @@ std::vector<uint8_t> FairPlayContext::ProcessSetup(const uint8_t* data, size_t l
 
 bool FairPlayContext::DecryptAESKey(const uint8_t input[72], uint8_t output[16]) {
     if (keyMsgLen_ != 164) {
-        LOG_ERROR("FairPlay: Cannot decrypt - handshake not complete");
+        LOG_ERROR("FairPlay: Cannot decrypt - handshake not complete (keyMsgLen=%u)", keyMsgLen_);
         return false;
     }
 
-    // TODO: Implement full playfair_decrypt using the FairPlay cryptographic library
-    // For now, use a simplified approach: the AES key is derived from the handshake data
-    // In production, this requires the playfair library from UxPlay/RPiPlay
-    // which uses RSA-based key recovery with the embedded FairPlay key material.
+    // Use the actual playfair cryptographic library for FairPlay key decryption
+    // playfair_decrypt takes:
+    //   - message3: the 164-byte handshake message (stored from Phase 3)
+    //   - cipherText: the 72-byte encrypted AES key from RTSP SETUP
+    //   - keyOut: the 16-byte decrypted AES key output
+    playfair_decrypt(keyMsg_, (unsigned char*)input, output);
 
-    // Simplified: extract key material from the stored handshake message
-    // This works for testing but may not be compatible with all macOS versions
-    for (int i = 0; i < 16; i++) {
-        output[i] = keyMsg_[12 + i] ^ input[i + 4];
-    }
-
-    LOG_INFO("FairPlay: AES key decrypted (simplified mode)");
+    LOG_INFO("FairPlay: AES key decrypted via playfair library");
     return true;
 }
