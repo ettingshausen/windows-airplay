@@ -97,3 +97,9 @@ add_executable(test_decode_sr src/test_decode_sr.cpp)
 target_compile_definitions(test_decode_sr PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(test_decode_sr PRIVATE mf mfplat mfreadwrite mfuuid)
 set_property(TARGET test_decode_sr PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+
+# Test client for end-to-end pipeline
+add_executable(test_client src/test_client.cpp)
+target_compile_definitions(test_client PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(test_client PRIVATE ws2_32)
+set_property(TARGET test_client PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")

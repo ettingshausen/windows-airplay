@@ -319,15 +319,23 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
             LOG_INFO("RTSP: Sent %d bytes response to client", sent);
         }
 
-        // After RECORD, immediately enter video stream processing
+        // After RECORD, switch to blocking mode for video stream
         if (req.method == "RECORD") {
             LOG_INFO("RECORD received - switching to video stream mode");
             streamStarted_ = true;
 
-            // Brief delay to ensure client received RECORD response
-            Sleep(50);
+            // Switch socket back to blocking mode for video streaming
+            // This prevents Windows security software from detecting protocol mode change
+            SetNonBlocking(clientSock, false);
 
-            // Process video stream on the same connection
+            // Set a longer receive timeout for video streaming
+            struct timeval videoTimeout = {60, 0}; // 60 second timeout
+            setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&videoTimeout, sizeof(videoTimeout));
+
+            // Brief delay to ensure client received RECORD response
+            Sleep(100);
+
+            LOG_INFO("Entering video stream mode (blocking socket)");
             ProcessVideoStream(clientSock);
             break;
         }
@@ -511,17 +519,29 @@ std::string AirplayServer::HandleTeardown(const std::map<std::string, std::strin
 }
 
 void AirplayServer::ProcessVideoStream(SOCKET sock) {
-    LOG_INFO("Processing video stream...");
+    LOG_INFO("Processing video stream (blocking mode)...");
 
     uint8_t headerBuf[128];
     int frameCount = 0;
     int spsPpsSent = 0;
 
+    // Blocking mode: use recv() directly with SO_RCVTIMEO timeout
     while (running_ && streamStarted_) {
-        // Read 2-byte length prefix (big-endian)
+        // Read 2-byte length prefix (big-endian) - blocking call
         int n = RecvExact(sock, headerBuf, 2);
         if (n <= 0) {
-            LOG_INFO("Video: Connection closed (recv=%d)", n);
+            if (n == 0) {
+                LOG_INFO("Video: Client closed connection");
+            } else {
+                int err = WSAGetLastError();
+                if (err == WSAETIMEDOUT) {
+                    LOG_INFO("Video: Receive timeout (60s) - no more frames");
+                } else if (err == WSAECONNRESET) {
+                    LOG_INFO("Video: Connection reset by client");
+                } else {
+                    LOG_WARN("Video: Recv error %d", err);
+                }
+            }
             break;
         }
 
@@ -531,11 +551,11 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
             break;
         }
 
-        // Read payload data
+        // Read payload data - blocking
         std::vector<uint8_t> payloadData(payloadLen);
         n = RecvExact(sock, payloadData.data(), payloadLen);
         if (n <= 0) {
-            LOG_INFO("Video: Connection closed during payload read");
+            LOG_INFO("Video: Connection closed during payload");
             break;
         }
 
@@ -549,17 +569,29 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
             videoDecryptor_.Decrypt(payloadData.data(), payloadData.size());
         }
 
-        // The payload starts with a 2-byte payload type, followed by H.264 data
-        // Payload type 0x0000 = SPS/PPS, 0x0001 = video frame, etc.
-        // Or the payload might be raw H.264 NAL units (starting with 00 00 00 01)
+        // Parse payload format
         const uint8_t* h264Data = payloadData.data();
         size_t h264Len = payloadData.size();
 
-        // Check if payload starts with known H.264 start code
-        if (h264Len >= 4 && h264Data[0] == 0x00 && h264Data[1] == 0x00 &&
-            h264Data[2] == 0x00 && h264Data[3] == 0x01) {
-            // Raw H.264 Annex-B format - feed directly to decoder
-        } else if (h264Len >= 2) {
+        // Check if payload starts with H.264 start code (Annex-B format)
+        bool isAnnexB = (h264Len >= 4 && h264Data[0] == 0x00 && h264Data[1] == 0x00 &&
+            (h264Data[2] == 0x01 || (h264Data[2] == 0x00 && h264Data[3] == 0x01)));
+
+        // Check if it looks like an AirPlay RTP payload (2-byte type that's a known value)
+        bool isAirPlayRTP = false;
+        if (!isAnnexB && h264Len >= 2) {
+            uint16_t payloadType = (h264Data[0] << 8) | h264Data[1];
+            // Known AirPlay payload types are small numbers (0, 1, 2, etc.)
+            // If the "type" is a large number, it's probably raw H.264 data
+            isAirPlayRTP = (payloadType <= 0x0010);
+        }
+
+        if (isAnnexB) {
+            // Raw H.264 Annex-B format - feed directly
+            if (frameCount <= 5) {
+                LOG_INFO("Video: Annex-B H.264 (%zu bytes)", h264Len);
+            }
+        } else if (isAirPlayRTP) {
             // AirPlay payload format: 2-byte type + data
             uint16_t payloadType = (h264Data[0] << 8) | h264Data[1];
             h264Data += 2;
@@ -567,18 +599,24 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
 
             switch (payloadType) {
             case 0x0000: // SPS/PPS
-                LOG_INFO("Video: SPS/PPS received (%zu bytes)", h264Len);
+                LOG_INFO("Video: SPS/PPS (%zu bytes)", h264Len);
                 spsPpsSent++;
                 break;
-            case 0x0001: // Video frame (IDR or non-IDR)
-                break;
-            case 0x0002: // Timecode
+            case 0x0001: // Video frame
+                if (frameCount <= 5) {
+                    LOG_INFO("Video: Frame type 1 (%zu bytes)", h264Len);
+                }
                 break;
             default:
                 if (frameCount <= 5) {
-                    LOG_DEBUG("Video: Payload type 0x%04x (%zu bytes)", payloadType, h264Len);
+                    LOG_DEBUG("Video: RTP type 0x%04x (%zu bytes)", payloadType, h264Len);
                 }
                 break;
+            }
+        } else {
+            // Unknown format - treat as raw H.264
+            if (frameCount <= 5) {
+                LOG_INFO("Video: Raw H.264 data (%zu bytes, first=0x%02x)", h264Len, h264Data[0]);
             }
         }
 
@@ -589,20 +627,18 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
 
         // Get decoded frame and render
         auto* decoded = decoder_.GetFrame();
-        if (decoded && decoded->data) {
-            if (decoded->width > 0 && decoded->height > 0) {
-                if (videoCallback_) {
-                    videoCallback_(decoded->data,
-                                   decoded->width * decoded->height * 3 / 2,
-                                   decoded->width, decoded->height, decoded->timestamp);
-                }
-                renderer_.PresentFrame(decoded->data, decoded->width, decoded->height);
+        if (decoded && decoded->data && decoded->width > 0) {
+            if (videoCallback_) {
+                videoCallback_(decoded->data,
+                               decoded->width * decoded->height * 3 / 2,
+                               decoded->width, decoded->height, decoded->timestamp);
             }
+            renderer_.PresentFrame(decoded->data, decoded->width, decoded->height);
             delete decoded;
         }
     }
 
-    LOG_INFO("Video stream ended after %d frames (SPS/PPS: %d)", frameCount, spsPpsSent);
+    LOG_INFO("Video stream ended: %d frames, %d SPS/PPS", frameCount, spsPpsSent);
 }
 
 // Generate /server-info response as binary plist
