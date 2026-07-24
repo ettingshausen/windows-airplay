@@ -58,6 +58,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     winmm           # Windows Multimedia (WASAPI timing)
     d3dcompiler     # D3D shader compilation
     mfreadwrite     # Media Foundation SourceReader
+    "${CMAKE_CURRENT_SOURCE_DIR}/dnssd.lib"  # Bonjour SDK
 )
 
 # Compiler options
