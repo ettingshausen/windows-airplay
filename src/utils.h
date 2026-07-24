@@ -19,11 +19,24 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
-// Logging macros
-#define LOG_INFO(fmt, ...)  printf("[INFO]  " fmt "\n", ##__VA_ARGS__)
-#define LOG_WARN(fmt, ...)  printf("[WARN]  " fmt "\n", ##__VA_ARGS__)
-#define LOG_ERROR(fmt, ...) printf("[ERROR] " fmt "\n", ##__VA_ARGS__)
-#define LOG_DEBUG(fmt, ...) printf("[DEBUG] " fmt "\n", ##__VA_ARGS__)
+// Global log file for capturing all output
+inline FILE*& GetLogFile() {
+    static FILE* logFile = nullptr;
+    return logFile;
+}
+
+inline void SetLogFile(FILE* f) { GetLogFile() = f; }
+
+// Logging macros - write to both console and log file
+#define LOG_IMPL(level, fmt, ...) do { \
+    printf("[" level "] " fmt "\n", ##__VA_ARGS__); \
+    if (GetLogFile()) { fprintf(GetLogFile(), "[" level "] " fmt "\n", ##__VA_ARGS__); fflush(GetLogFile()); } \
+} while(0)
+
+#define LOG_INFO(fmt, ...)  LOG_IMPL("INFO",  fmt, ##__VA_ARGS__)
+#define LOG_WARN(fmt, ...)  LOG_IMPL("WARN",  fmt, ##__VA_ARGS__)
+#define LOG_ERROR(fmt, ...) LOG_IMPL("ERROR", fmt, ##__VA_ARGS__)
+#define LOG_DEBUG(fmt, ...) LOG_IMPL("DEBUG", fmt, ##__VA_ARGS__)
 
 // HRESULT checking
 #define HR_CHECK(hr, msg) do { \

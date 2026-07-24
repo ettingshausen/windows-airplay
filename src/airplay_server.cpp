@@ -231,23 +231,39 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
         int bytesRead = recv(clientSock, buf, sizeof(buf), 0);
         if (bytesRead <= 0) {
             if (bytesRead == 0) {
-                LOG_INFO("Client disconnected");
+                LOG_INFO("Client disconnected (clean close)");
             } else {
                 int err = WSAGetLastError();
-                if (err == WSAEWOULDBLOCK) continue; // No data yet, loop again
+                if (err == WSAEWOULDBLOCK) continue;
                 LOG_WARN("Recv error: %d", err);
             }
             break;
         }
 
+        // Log raw data received (first 100 bytes for debugging)
+        if (bytesRead > 0) {
+            char hexPreview[256] = {};
+            int hexLen = 0;
+            for (int i = 0; i < bytesRead && i < 32 && hexLen < 240; i++) {
+                hexLen += snprintf(hexPreview + hexLen, 256 - hexLen, "%02X ", (uint8_t)buf[i]);
+            }
+            LOG_INFO("Received %d bytes: [%.80s] hex: [%.200s]",
+                     bytesRead, buf, hexPreview);
+        }
         buffer.append(buf, bytesRead);
 
         // Check if we have a complete RTSP request
         size_t headerEnd = buffer.find("\r\n\r\n");
+        size_t headerLen = 4;
+        if (headerEnd == std::string::npos) {
+            // Try LF-only line endings
+            headerEnd = buffer.find("\n\n");
+            headerLen = 2;
+        }
         if (headerEnd == std::string::npos) continue;
 
         // Extract the request
-        std::string rawRequest = buffer.substr(0, headerEnd + 4);
+        std::string rawRequest = buffer.substr(0, headerEnd + headerLen);
 
         // Check for Content-Length
         std::string lowerReq = rawRequest;
@@ -257,10 +273,13 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
         if (clPos != std::string::npos) {
             size_t valStart = clPos + 15;
             size_t valEnd = lowerReq.find("\r\n", valStart);
-            contentLength = std::stoi(Trim(lowerReq.substr(valStart, valEnd - valStart)));
+            if (valEnd == std::string::npos) valEnd = lowerReq.find("\n", valStart);
+            if (valEnd != std::string::npos) {
+                contentLength = std::stoi(Trim(lowerReq.substr(valStart, valEnd - valStart)));
+            }
         }
 
-        size_t totalNeeded = headerEnd + 4 + contentLength;
+        size_t totalNeeded = headerEnd + headerLen + contentLength;
         if (buffer.size() < totalNeeded) continue; // Need more data
 
         std::string fullRequest = buffer.substr(0, totalNeeded);

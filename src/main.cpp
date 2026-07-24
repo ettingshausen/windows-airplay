@@ -38,6 +38,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     SetConsoleTitleA("WinAirplay - Console");
     SetConsoleOutputCP(CP_UTF8);
 
+    // Also log to file for debugging
+    FILE* logFile = nullptr;
+    fopen_s(&logFile, "winairplay.log", "w");
+    if (logFile) {
+        setvbuf(logFile, nullptr, _IONBF, 0); // Disable buffering
+        SetLogFile(logFile);
+    }
+
     // Check command line for interface selection: --ip=X.X.X.X
     std::string cmdLineIp;
     {
