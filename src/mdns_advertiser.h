@@ -31,4 +31,5 @@ private:
     std::thread thread_;
     MDNSConfig config_;
     SOCKET sockets_[2] = {INVALID_SOCKET, INVALID_SOCKET}; // mDNS sockets
+    std::string hostname_; // IP-based hostname for A records
 };

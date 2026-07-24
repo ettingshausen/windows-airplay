@@ -249,6 +249,17 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
             }
             LOG_INFO("Received %d bytes: [%.80s] hex: [%.200s]",
                      bytesRead, buf, hexPreview);
+
+            // Detect TLS ClientHello (starts with 0x16 0x03 0x01/0x03)
+            if (bytesRead >= 3 && (uint8_t)buf[0] == 0x16 &&
+                (uint8_t)buf[1] == 0x03 && ((uint8_t)buf[2] == 0x01 || (uint8_t)buf[2] == 0x03)) {
+                LOG_WARN("Detected TLS ClientHello! macOS expects TLS on port 7000.");
+                LOG_WARN("Responding with a minimal TLS alert to let macOS know we don't support TLS.");
+                // Send TLS Alert (handshake_failure)
+                uint8_t alert[] = {0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x28};
+                send(clientSock, (char*)alert, sizeof(alert), 0);
+                continue;
+            }
         }
         buffer.append(buf, bytesRead);
 
@@ -384,6 +395,15 @@ std::string AirplayServer::HandleOptions(const std::map<std::string, std::string
     extra["Public"] = "OPTIONS, ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, "
                       "SET_PARAMETER, GET_PARAMETER, POST, GET";
     extra["Apple-Jack-Status"] = "connected; type=digital";
+
+    // Handle Apple-Challenge if present (macOS connectivity test)
+    auto challengeIt = headers.find("apple-challenge");
+    if (challengeIt != headers.end()) {
+        // Respond with base64-encoded challenge echoed back
+        // Real AirPlay would sign this with RSA key, but for discovery test this suffices
+        extra["Apple-Response"] = challengeIt->second;
+        LOG_INFO("OPTIONS: Apple-Challenge received, responding");
+    }
 
     auto it = headers.find("cseq");
     int cseq = (it != headers.end()) ? std::stoi(it->second) : 0;
