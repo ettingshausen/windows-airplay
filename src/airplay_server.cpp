@@ -127,19 +127,32 @@ std::string AirplayServer::BuildRTSPResponse(int statusCode, int cseq,
 
 bool AirplayServer::Start(uint16_t port, const std::string& bindIP) {
     port_ = port;
+    LOG_INFO("Starting AirPlay server on port %d, IP: %s", port, bindIP.empty() ? "all" : bindIP.c_str());
 
     WSADATA wsaData;
-    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return false;
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        LOG_ERROR("WSAStartup failed");
+        return false;
+    }
 
     listenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listenSock_ == INVALID_SOCKET) return false;
+    if (listenSock_ == INVALID_SOCKET) {
+        LOG_ERROR("Failed to create socket: %d", WSAGetLastError());
+        return false;
+    }
 
     SetReuseAddr(listenSock_);
 
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    // Listen on ALL interfaces (INADDR_ANY) so Mac on any subnet can connect
-    addr.sin_addr.s_addr = INADDR_ANY;
+    // Bind to specific IP if provided, otherwise all interfaces
+    if (!bindIP.empty()) {
+        inet_pton(AF_INET, bindIP.c_str(), &addr.sin_addr);
+        LOG_INFO("Binding to specific IP %s:%d", bindIP.c_str(), port);
+    } else {
+        addr.sin_addr.s_addr = INADDR_ANY;
+        LOG_INFO("Binding to all interfaces (0.0.0.0:%d)", port);
+    }
     addr.sin_port = htons(port);
 
     if (bind(listenSock_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
@@ -158,6 +171,31 @@ bool AirplayServer::Start(uint16_t port, const std::string& bindIP) {
     acceptThread_ = std::thread(&AirplayServer::AcceptLoop, this);
 
     LOG_INFO("AirPlay RTSP server listening on port %d", port);
+
+    // Start RAOP server on port + 1
+    uint16_t raopPort = port + 1;
+    raopListenSock_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (raopListenSock_ != INVALID_SOCKET) {
+        SetReuseAddr(raopListenSock_);
+        addr.sin_port = htons(raopPort);
+
+        if (bind(raopListenSock_, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+            if (listen(raopListenSock_, 1) == 0) {
+                raopAcceptThread_ = std::thread(&AirplayServer::RaopAcceptLoop, this);
+                LOG_INFO("RAOP server listening on port %d", raopPort);
+            } else {
+                LOG_ERROR("Failed to listen on RAOP port %d: %d", raopPort, WSAGetLastError());
+                closesocket(raopListenSock_);
+                raopListenSock_ = INVALID_SOCKET;
+            }
+        } else {
+            LOG_ERROR("Failed to bind to RAOP port %d: %d", raopPort, WSAGetLastError());
+            closesocket(raopListenSock_);
+            raopListenSock_ = INVALID_SOCKET;
+        }
+    }
+
+    LOG_INFO("=== AirPlay server ready, waiting for Mac connections ===");
     return true;
 }
 
@@ -167,12 +205,20 @@ void AirplayServer::Stop() {
         closesocket(listenSock_);
         listenSock_ = INVALID_SOCKET;
     }
+    if (raopListenSock_ != INVALID_SOCKET) {
+        closesocket(raopListenSock_);
+        raopListenSock_ = INVALID_SOCKET;
+    }
     if (acceptThread_.joinable()) acceptThread_.join();
+    if (raopAcceptThread_.joinable()) raopAcceptThread_.join();
     if (videoThread_.joinable()) videoThread_.join();
     WSACleanup();
 }
 
 void AirplayServer::AcceptLoop() {
+    LOG_INFO("AirPlay AcceptLoop started, waiting for connections on port 7000...");
+    int loopCount = 0;
+
     while (running_) {
         struct timeval timeout = {1, 0};
         fd_set readfds;
@@ -180,6 +226,13 @@ void AirplayServer::AcceptLoop() {
         FD_SET(listenSock_, &readfds);
 
         int ret = select(0, &readfds, nullptr, nullptr, &timeout);
+
+        // 每 10 秒输出一次心跳日志
+        loopCount++;
+        if (loopCount % 10 == 0) {
+            LOG_INFO("[Heartbeat] AcceptLoop alive, waiting for connections...");
+        }
+
         if (ret <= 0) continue;
 
         struct sockaddr_in clientAddr;
@@ -189,53 +242,106 @@ void AirplayServer::AcceptLoop() {
         if (clientSock != INVALID_SOCKET) {
             char ip[INET_ADDRSTRLEN];
             inet_ntop(AF_INET, &clientAddr.sin_addr, ip, sizeof(ip));
-            LOG_INFO("Incoming connection from %s:%d", ip, ntohs(clientAddr.sin_port));
+            LOG_INFO(">>> INCOMING CONNECTION from %s:%d <<<", ip, ntohs(clientAddr.sin_port));
 
             // Handle client in this thread (single client for now)
-            HandleClient(clientSock);
+            HandleClient(clientSock, false);
+            LOG_INFO(">>> Connection from %s:%d closed <<<", ip, ntohs(clientAddr.sin_port));
         }
     }
+    LOG_INFO("AirPlay AcceptLoop stopped");
 }
 
-void AirplayServer::HandleClient(SOCKET clientSock) {
+void AirplayServer::RaopAcceptLoop() {
+    LOG_INFO("RAOP AcceptLoop started, waiting for connections on port 7001...");
+    int loopCount = 0;
+
+    while (running_) {
+        struct timeval timeout = {1, 0};
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(raopListenSock_, &readfds);
+
+        int ret = select(0, &readfds, nullptr, nullptr, &timeout);
+
+        // 每 10 秒输出一次心跳日志
+        loopCount++;
+        if (loopCount % 10 == 0) {
+            LOG_INFO("[Heartbeat] RAOP AcceptLoop alive, waiting for connections...");
+        }
+
+        if (ret <= 0) continue;
+
+        struct sockaddr_in clientAddr;
+        int addrLen = sizeof(clientAddr);
+        SOCKET clientSock = accept(raopListenSock_, (struct sockaddr*)&clientAddr, &addrLen);
+
+        if (clientSock != INVALID_SOCKET) {
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &clientAddr.sin_addr, ip, sizeof(ip));
+            LOG_INFO(">>> INCOMING RAOP CONNECTION from %s:%d <<<", ip, ntohs(clientAddr.sin_port));
+
+            // Handle RAOP client
+            HandleClient(clientSock, true);
+            LOG_INFO(">>> RAOP Connection from %s:%d closed <<<", ip, ntohs(clientAddr.sin_port));
+        }
+    }
+    LOG_INFO("RAOP AcceptLoop stopped");
+}
+
+void AirplayServer::HandleClient(SOCKET clientSock, bool isRaop) {
     std::string session = "CAFEBABE";
     std::string buffer;
+    const char* serviceType = isRaop ? "RAOP" : "AirPlay";
+
+    LOG_INFO("[%s] Entering HandleClient for socket %llu", serviceType, (unsigned long long)clientSock);
 
     // Use non-blocking socket with select() for more reliable timeout handling
     SetNonBlocking(clientSock, true);
 
+    LOG_INFO("[%s] Client connected, waiting for requests...", serviceType);
+
     while (running_) {
-        // Wait for data with select()
-        fd_set readfds;
-        FD_ZERO(&readfds);
-        FD_SET(clientSock, &readfds);
-        struct timeval tv = {10, 0}; // 10 second timeout per request
+        try {
+            // Wait for data with select()
+            fd_set readfds;
+            FD_ZERO(&readfds);
+            FD_SET(clientSock, &readfds);
+            struct timeval tv = {10, 0}; // 10 second timeout per request
 
-        int selRet = select(0, &readfds, nullptr, nullptr, &tv);
-        if (selRet <= 0) {
-            if (selRet == 0) {
-                LOG_INFO("Request timeout (10s)");
-            } else {
-                LOG_WARN("Select error: %d", WSAGetLastError());
+            LOG_INFO("[%s] Calling select()...", serviceType);
+            int selRet = select(0, &readfds, nullptr, nullptr, &tv);
+            LOG_INFO("[%s] select() returned %d", serviceType, selRet);
+
+            if (selRet <= 0) {
+                if (selRet == 0) {
+                    LOG_INFO("[%s] Request timeout (10s)", serviceType);
+                } else {
+                    LOG_WARN("[%s] Select error: %d", serviceType, WSAGetLastError());
+                }
+                break;
             }
-            break;
-        }
 
-        if (!FD_ISSET(clientSock, &readfds)) continue;
+            if (!FD_ISSET(clientSock, &readfds)) continue;
 
-        // Read data
-        char buf[8192];
-        int bytesRead = recv(clientSock, buf, sizeof(buf), 0);
-        if (bytesRead <= 0) {
-            if (bytesRead == 0) {
-                LOG_INFO("Client disconnected (clean close)");
-            } else {
-                int err = WSAGetLastError();
-                if (err == WSAEWOULDBLOCK) continue;
-                LOG_WARN("Recv error: %d", err);
+            // Read data
+            LOG_INFO("[%s] Calling recv()...", serviceType);
+            char buf[8192];
+            int bytesRead = recv(clientSock, buf, sizeof(buf), 0);
+            LOG_INFO("[%s] recv() returned %d", serviceType, bytesRead);
+
+            if (bytesRead <= 0) {
+                if (bytesRead == 0) {
+                    LOG_INFO("[%s] Client disconnected (clean close)", serviceType);
+                } else {
+                    int err = WSAGetLastError();
+                    if (err == WSAEWOULDBLOCK) continue;
+                    LOG_WARN("[%s] Recv error: %d", serviceType, err);
+                }
+                break;
             }
-            break;
-        }
+
+            LOG_INFO("[%s] Received %d bytes", serviceType, bytesRead);
 
         // Log raw data received (first 100 bytes for debugging)
         if (bytesRead > 0) {
@@ -244,8 +350,19 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
             for (int i = 0; i < bytesRead && i < 32 && hexLen < 240; i++) {
                 hexLen += snprintf(hexPreview + hexLen, 256 - hexLen, "%02X ", (uint8_t)buf[i]);
             }
-            LOG_INFO("Received %d bytes: [%.80s] hex: [%.200s]",
-                     bytesRead, buf, hexPreview);
+
+            // Safely extract text portion (up to first null or newline)
+            char textPreview[81] = {};
+            for (int i = 0; i < bytesRead && i < 80; i++) {
+                if (buf[i] == '\0' || buf[i] == '\r' || buf[i] == '\n') {
+                    textPreview[i] = '\0';
+                    break;
+                }
+                textPreview[i] = (buf[i] >= 32 && buf[i] < 127) ? buf[i] : '.';
+            }
+
+            LOG_INFO("[%s] Data hex: [%.200s]", serviceType, hexPreview);
+            LOG_INFO("[%s] Data text: [%.80s]", serviceType, textPreview);
 
             // Detect TLS ClientHello (starts with 0x16 0x03 0x01/0x03)
             if (bytesRead >= 3 && (uint8_t)buf[0] == 0x16 &&
@@ -311,6 +428,25 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
             if (!response.empty()) {
                 send(clientSock, response.c_str(), (int)response.size(), 0);
             }
+            continue;
+        }
+
+        // Check for HAP pairing endpoints (macOS uses these before RTSP)
+        if (req.method == "POST" && (req.uri == "/pair-setup" || req.uri == "/pair-verify" || req.uri == "/pair-add" || req.uri == "/pair-remove")) {
+            std::string response = HandleHAPPairing(req.uri, req.body);
+            send(clientSock, response.c_str(), (int)response.size(), 0);
+            LOG_INFO("HAP: Sent %s response", req.uri.c_str());
+            continue;
+        }
+
+        // Handle GET /info (macOS queries device info)
+        if (req.method == "GET" && req.uri == "/info") {
+            std::string plist = GenerateServerInfoPlist();
+            std::map<std::string, std::string> extra;
+            extra["Content-Type"] = "application/octet-stream";
+            std::string resp = BuildRTSPResponse(200, req.cseq, session, extra, plist);
+            send(clientSock, resp.c_str(), (int)resp.size(), 0);
+            LOG_INFO("RTSP: Sent /info response");
             continue;
         }
 
@@ -387,6 +523,13 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
             ProcessVideoStream(clientSock);
             break;
         }
+        } catch (const std::exception& e) {
+            LOG_ERROR("[%s] Exception in HandleClient: %s", serviceType, e.what());
+            break;
+        } catch (...) {
+            LOG_ERROR("[%s] Unknown exception in HandleClient", serviceType);
+            break;
+        }
     }
 
     closesocket(clientSock);
@@ -440,6 +583,76 @@ std::string AirplayServer::HandleFPSetup(const std::string& body, int cseq) {
     std::string header = resp.str();
     std::string fullResponse = header;
     fullResponse.append((const char*)responseData.data(), responseData.size());
+
+    return fullResponse;
+}
+
+std::string AirplayServer::HandleHAPPairing(const std::string& uri, const std::string& body) {
+    LOG_INFO("HAP Pairing: %s request (%zu bytes body)", uri.c_str(), body.size());
+
+    // HAP pairing uses TLV8 encoding (Type-Length-Value, 8-bit types)
+    // For now, return a minimal valid TLV8 response that allows pairing to proceed
+    // In a full implementation, this would handle proper SRP/X25519/Ed25519 exchanges
+
+    std::vector<uint8_t> tlvResponse;
+
+    if (uri == "/pair-setup") {
+        // Return M2 response with public key and salt
+        // TLV8 format: [Type][Length][Value...]
+        // Type 0x02 = PublicKey, Type 0x03 = Salt
+
+        // Generate random bytes for public key (32 bytes)
+        std::vector<uint8_t> publicKey(32);
+        for (int i = 0; i < 32; i++) {
+            publicKey[i] = (uint8_t)(rand() % 256);
+        }
+
+        // Generate random bytes for salt (16 bytes)
+        std::vector<uint8_t> salt(16);
+        for (int i = 0; i < 16; i++) {
+            salt[i] = (uint8_t)(rand() % 256);
+        }
+
+        // Add public key (Type 0x02)
+        tlvResponse.push_back(0x02); // PublicKey type
+        tlvResponse.push_back(0x20); // Length (32)
+        tlvResponse.insert(tlvResponse.end(), publicKey.begin(), publicKey.end());
+
+        // Add salt (Type 0x03)
+        tlvResponse.push_back(0x03); // Salt type
+        tlvResponse.push_back(0x10); // Length (16)
+        tlvResponse.insert(tlvResponse.end(), salt.begin(), salt.end());
+
+        LOG_INFO("HAP: Returning M2 response with random keys");
+    } else if (uri == "/pair-verify") {
+        // Return M4 response
+        // For now, just return success (no error)
+        tlvResponse.push_back(0x06); // Error type
+        tlvResponse.push_back(0x01); // Length
+        tlvResponse.push_back(0x00); // No error
+
+        LOG_INFO("HAP: Returning M4 success response");
+    } else {
+        // Default response for other endpoints
+        tlvResponse.push_back(0x06); // Error type
+        tlvResponse.push_back(0x01); // Length
+        tlvResponse.push_back(0x00); // No error
+    }
+
+    std::map<std::string, std::string> extra;
+    extra["Content-Type"] = "application/octet-stream";
+
+    std::ostringstream resp;
+    resp << "RTSP/1.0 200 OK\r\n";
+    resp << "CSeq: 1\r\n";
+    resp << "Date: Thu, 25 Jul 2026 00:00:00 GMT\r\n";
+    resp << "Content-Type: application/octet-stream\r\n";
+    resp << "Content-Length: " << tlvResponse.size() << "\r\n";
+    resp << "\r\n";
+
+    std::string header = resp.str();
+    std::string fullResponse = header;
+    fullResponse.append((const char*)tlvResponse.data(), tlvResponse.size());
 
     return fullResponse;
 }

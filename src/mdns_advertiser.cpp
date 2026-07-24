@@ -55,14 +55,18 @@ void MDNSAdvertiser::RunLoop() {
     // Register _airplay._tcp service
     TXTRecordRef airplayTxt;
     TXTRecordCreate(&airplayTxt, 0, nullptr);
-    TXTRecordSetValue(&airplayTxt, "deviceid", (uint8_t)config_.macAddress.size(), config_.macAddress.c_str());
-    TXTRecordSetValue(&airplayTxt, "features", 8, "0x5A7FFFF7");
-    TXTRecordSetValue(&airplayTxt, "flags", 3, "0x4");
-    TXTRecordSetValue(&airplayTxt, "model", 10, "AppleTV3,2");
-    TXTRecordSetValue(&airplayTxt, "srcvers", 6, "220.68");
-    TXTRecordSetValue(&airplayTxt, "vv", 1, "2");
-    TXTRecordSetValue(&airplayTxt, "pk", 64, "b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7");
-    TXTRecordSetValue(&airplayTxt, "pi", 36, "2e388006-13ba-4041-9a67-25dd4a43d536");
+
+    // TXT records with pk and pi - Mac may require these
+    TXTRecordSetValue(&airplayTxt, "deviceid", strlen(config_.macAddress.c_str()), config_.macAddress.c_str());
+    TXTRecordSetValue(&airplayTxt, "features", strlen("0x5A7FFFF7,0x1E"), "0x5A7FFFF7,0x1E");
+    TXTRecordSetValue(&airplayTxt, "flags", strlen("0x4"), "0x4");
+    TXTRecordSetValue(&airplayTxt, "manufacturer", strlen("AppleInc"), "AppleInc");
+    TXTRecordSetValue(&airplayTxt, "model", strlen("AppleTV6,2"), "AppleTV6,2");
+    TXTRecordSetValue(&airplayTxt, "pk", strlen("b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7"), "b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7");
+    TXTRecordSetValue(&airplayTxt, "pi", strlen("2e388006-13ba-4041-9a67-25dd4a43d536"), "2e388006-13ba-4041-9a67-25dd4a43d536");
+    TXTRecordSetValue(&airplayTxt, "serialNumber", strlen("C8QND1EGJC78"), "C8QND1EGJC78");
+    TXTRecordSetValue(&airplayTxt, "srcvers", strlen("660.5.1"), "660.5.1");
+    TXTRecordSetValue(&airplayTxt, "vv", strlen("2"), "2");
 
     // Port in network byte order
     uint16_t airplayPortNet = (config_.airplayPort >> 8) | (config_.airplayPort << 8);
@@ -72,7 +76,7 @@ void MDNSAdvertiser::RunLoop() {
         config_.deviceName.c_str(),
         "_airplay._tcp",
         nullptr,  // local domain
-        config_.localIP.c_str(),  // bind to specific IP (not computer name)
+        nullptr,  // Use system default hostname (generates proper SRV record)
         airplayPortNet,
         TXTRecordGetLength(&airplayTxt),
         TXTRecordGetBytesPtr(&airplayTxt),
@@ -86,20 +90,28 @@ void MDNSAdvertiser::RunLoop() {
     }
     TXTRecordDeallocate(&airplayTxt);
 
-    // Register _raop._tcp service
+    // Register _raop._tcp service - match real device format
     TXTRecordRef raopTxt;
     TXTRecordCreate(&raopTxt, 0, nullptr);
-    TXTRecordSetValue(&raopTxt, "txtvers", 1, "1");
-    TXTRecordSetValue(&raopTxt, "ch", 1, "2");
-    TXTRecordSetValue(&raopTxt, "cn", 7, "0,1,2,3");
-    TXTRecordSetValue(&raopTxt, "da", 4, "true");
-    TXTRecordSetValue(&raopTxt, "et", 5, "0,1,3,5");
-    TXTRecordSetValue(&raopTxt, "sr", 5, "44100");
-    TXTRecordSetValue(&raopTxt, "ss", 2, "16");
-    TXTRecordSetValue(&raopTxt, "tp", 3, "UDP");
-    TXTRecordSetValue(&raopTxt, "vn", 5, "65537");
-    TXTRecordSetValue(&raopTxt, "vs", 6, "220.68");
-    TXTRecordSetValue(&raopTxt, "pk", 64, "b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7");
+
+    TXTRecordSetValue(&raopTxt, "ch", strlen("2"), "2");
+    TXTRecordSetValue(&raopTxt, "cn", strlen("0,1,2,3"), "0,1,2,3");
+    TXTRecordSetValue(&raopTxt, "da", strlen("true"), "true");
+    TXTRecordSetValue(&raopTxt, "et", strlen("0,3,5,6"), "0,3,5,6");
+    TXTRecordSetValue(&raopTxt, "ft", strlen("0x5A7FFFF7,0x1E"), "0x5A7FFFF7,0x1E");
+    TXTRecordSetValue(&raopTxt, "md", strlen("0,1,2"), "0,1,2");
+    TXTRecordSetValue(&raopTxt, "rhd", strlen("6.0.0.0"), "6.0.0.0");
+    TXTRecordSetValue(&raopTxt, "rsf", strlen("0x4"), "0x4");
+    TXTRecordSetValue(&raopTxt, "sf", strlen("0x4"), "0x4");
+    TXTRecordSetValue(&raopTxt, "sr", strlen("44100"), "44100");
+    TXTRecordSetValue(&raopTxt, "ss", strlen("16"), "16");
+    TXTRecordSetValue(&raopTxt, "sv", strlen("false"), "false");
+    TXTRecordSetValue(&raopTxt, "tp", strlen("UDP"), "UDP");
+    TXTRecordSetValue(&raopTxt, "txtvers", strlen("1"), "1");
+    TXTRecordSetValue(&raopTxt, "vf", strlen("p2000.1.1"), "p2000.1.1");
+    TXTRecordSetValue(&raopTxt, "vn", strlen("65537"), "65537");
+    TXTRecordSetValue(&raopTxt, "vs", strlen("660.5.1"), "660.5.1");
+    TXTRecordSetValue(&raopTxt, "pk", strlen("b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7"), "b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7");
 
     std::string raopName = MacNoColons(config_.macAddress) + "@" + config_.deviceName;
     uint16_t raopPortNet = (config_.raopPort >> 8) | (config_.raopPort << 8);
@@ -109,7 +121,7 @@ void MDNSAdvertiser::RunLoop() {
         raopName.c_str(),
         "_raop._tcp",
         nullptr,
-        config_.localIP.c_str(),  // bind to specific IP
+        nullptr,  // Use system default hostname
         raopPortNet,
         TXTRecordGetLength(&raopTxt),
         TXTRecordGetBytesPtr(&raopTxt),

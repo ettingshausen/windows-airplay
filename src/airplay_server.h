@@ -27,6 +27,7 @@ public:
     ~AirplayServer() { Stop(); }
 
     // Start listening on the given port, optionally bound to a specific IP
+    // Also starts RAOP service on port+1
     bool Start(uint16_t port = 7000, const std::string& bindIP = "");
     void Stop();
 
@@ -41,10 +42,12 @@ public:
 
     bool IsRunning() const { return running_; }
     uint16_t GetPort() const { return port_; }
+    uint16_t GetRaopPort() const { return port_ + 1; }
 
 private:
     void AcceptLoop();
-    void HandleClient(SOCKET clientSock);
+    void RaopAcceptLoop();
+    void HandleClient(SOCKET clientSock, bool isRaop = false);
 
     // RTSP handling
     std::string HandleRTSPRequest(const std::string& request, SOCKET sock);
@@ -64,6 +67,7 @@ private:
     std::string HandleTeardown(const std::map<std::string, std::string>& headers,
                                int cseq, const std::string& session);
     std::string HandleFPSetup(const std::string& body, int cseq);
+    std::string HandleHAPPairing(const std::string& uri, const std::string& body);
 
     // Generate /server-info response (binary plist)
     std::string GenerateServerInfoPlist();
@@ -91,8 +95,10 @@ private:
     // State
     uint16_t port_ = 7000;
     SOCKET listenSock_ = INVALID_SOCKET;
+    SOCKET raopListenSock_ = INVALID_SOCKET;
     std::atomic<bool> running_{false};
     std::thread acceptThread_;
+    std::thread raopAcceptThread_;
     std::thread videoThread_;
     std::mutex clientMutex_;
 

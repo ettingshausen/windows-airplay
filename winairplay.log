@@ -1,0 +1,8 @@
+[WARN] No hardware H264 decoder found
+[INFO] H264: Default output type: 1920x1080 (will update from SPS)
+[INFO] H264: Using software decoder
+[INFO] AirPlay RTSP server listening on port 7000
+[INFO] mDNS: Registering 'WinAirplay' at 192.168.137.1 via Bonjour SDK
+[INFO] Ready! Open AirPlay on your Mac/iPhone and select 'WinAirplay'
+[INFO] Bonjour: Registered _airplay._tcp 'WinAirplay' port 7000
+[INFO] Bonjour: Registered _raop._tcp '8EE9EEB4154F@WinAirplay' port 7001
