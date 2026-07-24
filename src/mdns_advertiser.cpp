@@ -71,7 +71,8 @@ void MDNSAdvertiser::RunLoop() {
         (DNSServiceRef*)&airplayRef_, 0, 0,
         config_.deviceName.c_str(),
         "_airplay._tcp",
-        nullptr, nullptr,
+        nullptr,  // local domain
+        config_.localIP.c_str(),  // bind to specific IP (not computer name)
         airplayPortNet,
         TXTRecordGetLength(&airplayTxt),
         TXTRecordGetBytesPtr(&airplayTxt),
@@ -107,7 +108,8 @@ void MDNSAdvertiser::RunLoop() {
         (DNSServiceRef*)&raopRef_, 0, 0,
         raopName.c_str(),
         "_raop._tcp",
-        nullptr, nullptr,
+        nullptr,
+        config_.localIP.c_str(),  // bind to specific IP
         raopPortNet,
         TXTRecordGetLength(&raopTxt),
         TXTRecordGetBytesPtr(&raopTxt),

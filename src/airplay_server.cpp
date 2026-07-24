@@ -138,11 +138,8 @@ bool AirplayServer::Start(uint16_t port, const std::string& bindIP) {
 
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    if (!bindIP.empty()) {
-        inet_pton(AF_INET, bindIP.c_str(), &addr.sin_addr);
-    } else {
-        addr.sin_addr.s_addr = INADDR_ANY;
-    }
+    // Listen on ALL interfaces (INADDR_ANY) so Mac on any subnet can connect
+    addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(port);
 
     if (bind(listenSock_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
@@ -264,10 +261,16 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
         buffer.append(buf, bytesRead);
 
         // Check if we have a complete RTSP request
+        // Try real CRLF first, then literal \r\n text, then LF-only
         size_t headerEnd = buffer.find("\r\n\r\n");
         size_t headerLen = 4;
         if (headerEnd == std::string::npos) {
-            // Try LF-only line endings
+            // Try literal \r\n text (from PowerShell/test clients)
+            headerEnd = buffer.find("\\r\\n\\r\\n");
+            headerLen = 8;
+        }
+        if (headerEnd == std::string::npos) {
+            // Try LF-only
             headerEnd = buffer.find("\n\n");
             headerLen = 2;
         }
@@ -284,6 +287,7 @@ void AirplayServer::HandleClient(SOCKET clientSock) {
         if (clPos != std::string::npos) {
             size_t valStart = clPos + 15;
             size_t valEnd = lowerReq.find("\r\n", valStart);
+            if (valEnd == std::string::npos) valEnd = lowerReq.find("\\r\\n", valStart);
             if (valEnd == std::string::npos) valEnd = lowerReq.find("\n", valStart);
             if (valEnd != std::string::npos) {
                 contentLength = std::stoi(Trim(lowerReq.substr(valStart, valEnd - valStart)));
