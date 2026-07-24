@@ -26,8 +26,8 @@ public:
     AirplayServer() = default;
     ~AirplayServer() { Stop(); }
 
-    // Start listening on the given port
-    bool Start(uint16_t port = 7000);
+    // Start listening on the given port, optionally bound to a specific IP
+    bool Start(uint16_t port = 7000, const std::string& bindIP = "");
     void Stop();
 
     // Set callbacks

@@ -125,7 +125,7 @@ std::string AirplayServer::BuildRTSPResponse(int statusCode, int cseq,
     return resp.str();
 }
 
-bool AirplayServer::Start(uint16_t port) {
+bool AirplayServer::Start(uint16_t port, const std::string& bindIP) {
     port_ = port;
 
     WSADATA wsaData;
@@ -138,7 +138,11 @@ bool AirplayServer::Start(uint16_t port) {
 
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    if (!bindIP.empty()) {
+        inet_pton(AF_INET, bindIP.c_str(), &addr.sin_addr);
+    } else {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    }
     addr.sin_port = htons(port);
 
     if (bind(listenSock_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {

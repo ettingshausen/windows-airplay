@@ -6,7 +6,9 @@
 #include "mdns_advertiser.h"
 #include <shellapi.h>
 #include <shellscalingapi.h>
+#include <iphlpapi.h>
 #pragma comment(lib, "shcore.lib")
+#pragma comment(lib, "iphlpapi.lib")
 
 // Application state
 static AirplayServer* g_server = nullptr;
@@ -27,6 +29,30 @@ void RemoveTrayIcon(HWND hwnd);
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                     PWSTR pCmdLine, int nCmdShow) {
+    // Allocate console for logging and interface selection
+    AllocConsole();
+    FILE* fp;
+    freopen_s(&fp, "CONOUT$", "w", stdout);
+    freopen_s(&fp, "CONOUT$", "w", stderr);
+    freopen_s(&fp, "CONIN$", "r", stdin);
+    SetConsoleTitleA("WinAirplay - Console");
+    SetConsoleOutputCP(CP_UTF8);
+
+    // Check command line for interface selection: --ip=X.X.X.X
+    std::string cmdLineIp;
+    {
+        int argc;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i < argc; i++) {
+                std::wstring arg(argv[i]);
+                if (arg.find(L"--ip=") == 0) {
+                    cmdLineIp = std::string(arg.begin() + 5, arg.end());
+                }
+            }
+            LocalFree(argv);
+        }
+    }
     g_hInstance = hInstance;
 
     // Enable DPI awareness
@@ -39,15 +65,92 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     WSADATA wsaData;
     WSAStartup(MAKEWORD(2, 2), &wsaData);
 
-    // Get system info
-    std::string localIP = GetLocalIPAddress();
-    std::string macAddr = GetMacAddress();
+    // Enumerate network interfaces and let user select
+    std::string localIP;
+    std::string macAddr;
+    {
+        // Get all network adapters
+        ULONG bufLen = sizeof(IP_ADAPTER_INFO);
+        std::vector<uint8_t> buf(bufLen);
+        PIP_ADAPTER_INFO pInfo = (PIP_ADAPTER_INFO)buf.data();
 
-    LOG_INFO("============================================");
-    LOG_INFO("  WinAirplay - AirPlay Receiver for Windows");
-    LOG_INFO("============================================");
-    LOG_INFO("Local IP: %s", localIP.c_str());
-    LOG_INFO("MAC Address: %s", macAddr.c_str());
+        if (GetAdaptersInfo(pInfo, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+            buf.resize(bufLen);
+            pInfo = (PIP_ADAPTER_INFO)buf.data();
+        }
+
+        struct NetInterface {
+            std::string name;
+            std::string ip;
+            std::string mac;
+            DWORD type;
+        };
+        std::vector<NetInterface> interfaces;
+
+        if (GetAdaptersInfo(pInfo, &bufLen) == NO_ERROR) {
+            PIP_ADAPTER_INFO p = pInfo;
+            while (p) {
+                if (p->IpAddressList.IpAddress.String[0] != '\0') {
+                    NetInterface ni;
+                    ni.name = p->Description;
+                    ni.ip = p->IpAddressList.IpAddress.String;
+                    char mac[18];
+                    snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                        p->Address[0], p->Address[1], p->Address[2],
+                        p->Address[3], p->Address[4], p->Address[5]);
+                    ni.mac = mac;
+                    ni.type = p->Type;
+                    // Skip loopback and non-usable interfaces
+                    if (ni.ip != "0.0.0.0" && ni.ip != "127.0.0.1") {
+                        interfaces.push_back(ni);
+                    }
+                }
+                p = p->Next;
+            }
+        }
+
+        // If IP specified via command line, find matching interface
+        if (!cmdLineIp.empty()) {
+            for (auto& ni : interfaces) {
+                if (ni.ip == cmdLineIp) {
+                    localIP = ni.ip;
+                    macAddr = ni.mac;
+                    printf("Using interface: %s (%s)\n", ni.name.c_str(), localIP.c_str());
+                    break;
+                }
+            }
+        }
+
+        if (localIP.empty()) {
+            printf("\n============================================\n");
+            printf("  WinAirplay - AirPlay Receiver for Windows\n");
+            printf("============================================\n\n");
+            printf("Available network interfaces:\n\n");
+
+            for (size_t i = 0; i < interfaces.size(); i++) {
+                printf("  [%zu] %-36s  IP: %-16s  MAC: %s\n",
+                       i + 1, interfaces[i].name.c_str(),
+                       interfaces[i].ip.c_str(), interfaces[i].mac.c_str());
+            }
+
+            printf("\nSelect interface [1-%zu] (default=1): ", interfaces.size());
+
+            int choice = 1;
+            if (interfaces.size() > 1) {
+                char input[64] = {};
+                if (fgets(input, sizeof(input), stdin) && input[0] >= '1' && input[0] <= '9') {
+                    choice = atoi(input);
+                    if (choice < 1 || choice > (int)interfaces.size()) choice = 1;
+                }
+            }
+
+            localIP = interfaces[choice - 1].ip;
+            macAddr = interfaces[choice - 1].mac;
+        }
+
+        printf("\n>> Broadcasting on: %s (MAC: %s)\n", localIP.c_str(), macAddr.c_str());
+        printf(">> RTSP server will listen on port 7000\n\n");
+    }
 
     // Create the main window
     WNDCLASSEX wc = {};
@@ -102,7 +205,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     });
 
     // Start the RTSP server
-    if (!g_server->Start(7000)) {
+    if (!g_server->Start(7000, localIP)) {
         LOG_ERROR("Failed to start RTSP server on port 7000");
         delete g_server;
         return 1;
