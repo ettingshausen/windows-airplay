@@ -2,6 +2,8 @@
 #include "d3d_renderer.h"
 #include "utils.h"
 #include <d3dcompiler.h>
+#include <d3d10.h>
+#include <cstring>
 
 // Simple fullscreen quad vertex shader (HLSL compiled inline)
 static const char kVertexShader[] = R"(
@@ -23,6 +25,10 @@ VS_OUTPUT main(VS_INPUT input) {
 
 // NV12 to RGBA pixel shader
 static const char kPixelShader[] = R"(
+cbuffer Crop : register(b0) {
+    float2 cropScale;
+    float2 cropPad;
+};
 Texture2D<float> texY : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState samp : register(s0);
@@ -37,8 +43,9 @@ float3 YUVtoRGB(float y, float2 uv) {
 }
 
 float4 main(float4 pos : SV_POSITION, float2 tex : TEXCOORD) : SV_TARGET {
-    float y = texY.Sample(samp, tex);
-    float2 uv = texUV.Sample(samp, tex);
+    float2 st = tex * cropScale;
+    float y = texY.Sample(samp, st);
+    float2 uv = texUV.Sample(samp, st);
     float3 rgb = YUVtoRGB(y, uv);
     return float4(rgb, 1.0);
 }
@@ -63,7 +70,7 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
     };
     D3D_FEATURE_LEVEL featureLevel;
 
-    UINT createFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    UINT createFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #ifdef _DEBUG
     createFlags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
@@ -72,10 +79,36 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
         createFlags, featureLevels, 2,
         D3D11_SDK_VERSION, &device_, &featureLevel, &context_);
+    if (FAILED(hr)) {
+        // Retry without video support (software renderer / old driver).
+        createFlags &= ~D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            createFlags, featureLevels, 2,
+            D3D11_SDK_VERSION, &device_, &featureLevel, &context_);
+    }
 
     if (FAILED(hr)) {
         LOG_ERROR("D3D11CreateDevice failed: 0x%08X", hr);
         return false;
+    }
+
+    // Decoder MFT and renderer share this device from two threads.
+    {
+        ID3D10Multithread* mt = nullptr;
+        if (SUCCEEDED(device_->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt))) {
+            mt->SetMultithreadProtected(TRUE);
+            mt->Release();
+        }
+    }
+
+    if (FAILED(device_->QueryInterface(IID_PPV_ARGS(&videoDevice_))) ||
+        FAILED(context_->QueryInterface(IID_PPV_ARGS(&videoContext_)))) {
+        if (videoDevice_) { videoDevice_->Release(); videoDevice_ = nullptr; }
+        if (videoContext_) { videoContext_->Release(); videoContext_ = nullptr; }
+        LOG_INFO("Renderer: D3D11 video processor unavailable (hardware decode will fall back)");
+    } else {
+        LOG_INFO("Renderer: D3D11 video processor ready for zero-copy hardware decode");
     }
 
     // Get DXGI device
@@ -86,6 +119,7 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
     // Get DXGI adapter
     IDXGIAdapter* dxgiAdapter = nullptr;
     hr = dxgiDevice->GetAdapter(&dxgiAdapter);
+    dxgiDevice->SetMaximumFrameLatency(2);
     dxgiDevice->Release();
     if (FAILED(hr)) return false;
 
@@ -102,9 +136,9 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
     scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     scDesc.SampleDesc.Count = 1;
     scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.BufferCount = 2;
+    scDesc.BufferCount = 3;
     scDesc.Scaling = DXGI_SCALING_STRETCH;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
     hr = dxgiFactory->CreateSwapChainForHwnd(
@@ -154,6 +188,32 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
     vsBlob->Release();
     psBlob->Release();
 
+    // Static fullscreen quad (created once instead of per presented frame)
+    {
+        Vertex vertices[] = {
+            {-1, -1, 0, 0, 1},
+            {-1,  1, 0, 0, 0},
+            { 1, -1, 0, 1, 1},
+            { 1,  1, 0, 1, 0},
+        };
+        D3D11_BUFFER_DESC vbDesc = {};
+        vbDesc.ByteWidth = sizeof(vertices);
+        vbDesc.Usage = D3D11_USAGE_IMMUTABLE;
+        vbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        D3D11_SUBRESOURCE_DATA vbData = {};
+        vbData.pSysMem = vertices;
+        hr = device_->CreateBuffer(&vbDesc, &vbData, &vertexBuffer_);
+        if (FAILED(hr)) return false;
+
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = 16;
+        cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        hr = device_->CreateBuffer(&cbDesc, nullptr, &cropCB_);
+        if (FAILED(hr)) return false;
+    }
+
     // Create sampler
     D3D11_SAMPLER_DESC sampDesc = {};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -186,6 +246,7 @@ void D3DRenderer::ReleaseRenderTargetResources() {
 HRESULT D3DRenderer::CreateNV12Texture(int width, int height) {
     // Release old texture
     if (nv12SRV_) { nv12SRV_->Release(); nv12SRV_ = nullptr; }
+    if (nv12SRVUV_) { nv12SRVUV_->Release(); nv12SRVUV_ = nullptr; }
     if (nv12Texture_) { nv12Texture_->Release(); nv12Texture_ = nullptr; }
 
     D3D11_TEXTURE2D_DESC desc = {};
@@ -202,63 +263,58 @@ HRESULT D3DRenderer::CreateNV12Texture(int width, int height) {
     HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &nv12Texture_);
     if (FAILED(hr)) return hr;
 
-    // Create SRVs for Y and UV planes
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Format = DXGI_FORMAT_R8_UNORM;
-    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Texture2D.MostDetailedMip = 0;
-    srvDesc.Texture2D.MipLevels = 1;
-    // Y plane SRV - we use a single SRV for simplicity
-    // For NV12, we need separate Y and UV SRVs
-    // But for our simple shader, we'll use one texture and handle it in the shader
+    // Create separate SRVs for Y (R8) and UV (R8G8) planes of the NV12 texture
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvY = {};
+    srvY.Format = DXGI_FORMAT_R8_UNORM;
+    srvY.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvY.Texture2D.MostDetailedMip = 0;
+    srvY.Texture2D.MipLevels = 1;
+    hr = device_->CreateShaderResourceView(nv12Texture_, &srvY, &nv12SRV_);
+    if (FAILED(hr)) { LOG_ERROR("Create SRV Y failed: 0x%08X", hr); return hr; }
 
-    // For now, just create the texture without SRVs
-    // We'll copy data directly
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvUV = {};
+    srvUV.Format = DXGI_FORMAT_R8G8_UNORM;
+    srvUV.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvUV.Texture2D.MostDetailedMip = 0;
+    srvUV.Texture2D.MipLevels = 1;
+    hr = device_->CreateShaderResourceView(nv12Texture_, &srvUV, &nv12SRVUV_);
+    if (FAILED(hr)) { LOG_ERROR("Create SRV UV failed: 0x%08X", hr); return hr; }
     return S_OK;
 }
 
-void D3DRenderer::PresentFrame(const uint8_t* yuvData, int width, int height) {
-    if (!device_ || !context_ || !swapChain_ || !rtv_) return;
+void D3DRenderer::RenderSRVs(ID3D11ShaderResourceView* y, ID3D11ShaderResourceView* uv,
+                             float cropU, float cropV, int width, int height) {
+    if (!device_ || !context_ || !swapChain_ || !rtv_ || !y || !uv ||
+        width <= 0 || height <= 0 || windowWidth_ <= 0 || windowHeight_ <= 0) return;
 
-    // Create or recreate NV12 texture if dimensions changed
-    if (width != videoWidth_ || height != videoHeight_) {
-        CreateNV12Texture(width, height);
-        videoWidth_ = width;
-        videoHeight_ = height;
+    if (cropCB_) {
+        D3D11_MAPPED_SUBRESOURCE cm = {};
+        if (SUCCEEDED(context_->Map(cropCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm))) {
+            float vals[4] = { cropU, cropV, 0.0f, 0.0f };
+            memcpy(cm.pData, vals, sizeof(vals));
+            context_->Unmap(cropCB_, 0);
+        }
     }
 
-    if (!nv12Texture_) return;
-
-    // Copy YUV data to texture
-    D3D11_MAPPED_SUBRESOURCE mapped;
-    HRESULT hr = context_->Map(nv12Texture_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-    if (FAILED(hr)) return;
-
-    // NV12 layout: Y plane followed by interleaved UV plane
-    uint8_t* dest = (uint8_t*)mapped.pData;
-    int destPitch = mapped.RowPitch;
-
-    // Copy Y plane
-    for (int y = 0; y < height; y++) {
-        memcpy(dest + y * destPitch, yuvData + y * width, width);
-    }
-
-    // Copy UV plane (interleaved, half height)
-    const uint8_t* uvSrc = yuvData + width * height;
-    for (int y = 0; y < height / 2; y++) {
-        memcpy(dest + (height + y) * destPitch, uvSrc + y * width, width);
-    }
-
-    context_->Unmap(nv12Texture_, 0);
-
-    // Render
-    float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float clearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     context_->ClearRenderTargetView(rtv_, clearColor);
 
-    // Set viewport
+    // Letterbox viewport preserving the video aspect ratio.
+    float videoAspect = (float)width / (float)height;
+    float windowAspect = (float)windowWidth_ / (float)windowHeight_;
+    int vpW = windowWidth_, vpH = windowHeight_, vpX = 0, vpY = 0;
+    if (windowAspect > videoAspect) {
+        vpW = (int)(windowHeight_ * videoAspect + 0.5f);
+        vpX = (windowWidth_ - vpW) / 2;
+    } else {
+        vpH = (int)(windowWidth_ / videoAspect + 0.5f);
+        vpY = (windowHeight_ - vpH) / 2;
+    }
     D3D11_VIEWPORT viewport = {};
-    viewport.Width = (float)windowWidth_;
-    viewport.Height = (float)windowHeight_;
+    viewport.TopLeftX = (float)vpX;
+    viewport.TopLeftY = (float)vpY;
+    viewport.Width = (float)vpW;
+    viewport.Height = (float)vpH;
     viewport.MaxDepth = 1.0f;
     context_->RSSetViewports(1, &viewport);
 
@@ -266,42 +322,306 @@ void D3DRenderer::PresentFrame(const uint8_t* yuvData, int width, int height) {
     context_->IASetInputLayout(inputLayout_);
     context_->VSSetShader(vertexShader_, nullptr, 0);
     context_->PSSetShader(pixelShader_, nullptr, 0);
+    context_->PSSetConstantBuffers(0, 1, &cropCB_);
     context_->PSSetSamplers(0, 1, &sampler_);
-
-    // Draw fullscreen quad
-    Vertex vertices[] = {
-        {-1, -1, 0, 0, 1},
-        {-1,  1, 0, 0, 0},
-        { 1, -1, 0, 1, 1},
-        { 1,  1, 0, 1, 0},
-    };
-
-    D3D11_BUFFER_DESC vbDesc = {};
-    vbDesc.ByteWidth = sizeof(vertices);
-    vbDesc.Usage = D3D11_USAGE_DYNAMIC;
-    vbDesc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    vbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
-    ID3D11Buffer* vb = nullptr;
-    device_->CreateBuffer(&vbDesc, nullptr, &vb);
-
-    D3D11_MAPPED_SUBRESOURCE vbMapped;
-    context_->Map(vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &vbMapped);
-    memcpy(vbMapped.pData, vertices, sizeof(vertices));
-    context_->Unmap(vb, 0);
+    context_->PSSetShaderResources(0, 1, &y);
+    context_->PSSetShaderResources(1, 1, &uv);
 
     UINT stride = sizeof(Vertex);
     UINT offset = 0;
-    context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    context_->IASetVertexBuffers(0, 1, &vertexBuffer_, &stride, &offset);
     context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-
-    // Bind NV12 texture (simplified - needs proper SRV setup)
-    // For now, just present what we have
     context_->Draw(4, 0);
 
-    vb->Release();
+    HRESULT phr = swapChain_->Present(0, 0);
+    videoActive_ = true;
+    static std::atomic<int> presentLogs{0};
+    if (presentLogs.fetch_add(1) < 3) {
+        LOG_INFO("Renderer: presented %dx%d frame in %dx%d window (hr=0x%08X)",
+                 width, height, windowWidth_, windowHeight_, (unsigned)phr);
+    }
+}
 
-    swapChain_->Present(1, 0); // VSync enabled
+void D3DRenderer::PresentFrame(const uint8_t* yuvData, int width, int height) {
+    std::lock_guard<std::mutex> lock(renderMutex_);
+    if (!device_ || !context_ || !swapChain_ || !rtv_ || !yuvData || width <= 0 || height <= 0) return;
+    if (windowWidth_ <= 0 || windowHeight_ <= 0) return;
+
+    if (width != videoWidth_ || height != videoHeight_) {
+        CreateNV12Texture(width, height);
+        videoWidth_ = width;
+        videoHeight_ = height;
+    }
+    if (!nv12Texture_) return;
+
+    static std::atomic<int> mapFailLogs{0};
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    HRESULT hr = context_->Map(nv12Texture_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr)) {
+        if (mapFailLogs.fetch_add(1) < 3) LOG_ERROR("Renderer: Map NV12 failed: 0x%08X", hr);
+        return;
+    }
+    uint8_t* dest = (uint8_t*)mapped.pData;
+    int destPitch = mapped.RowPitch;
+    const uint8_t* uvSrc = yuvData + width * height;
+    if (destPitch == width) {
+        memcpy(dest, yuvData, (size_t)width * height * 3 / 2);
+    } else {
+        for (int y = 0; y < height; y++)
+            memcpy(dest + (size_t)y * destPitch, yuvData + (size_t)y * width, width);
+        for (int y = 0; y < height / 2; y++)
+            memcpy(dest + (size_t)(height + y) * destPitch, uvSrc + (size_t)y * width, width);
+    }
+    context_->Unmap(nv12Texture_, 0);
+    RenderSRVs(nv12SRV_, nv12SRVUV_, 1.0f, 1.0f, width, height);
+}
+
+void D3DRenderer::ClearDecoderTextureCacheLocked() {
+    for (auto& e : decoderSrvCache_) {
+        if (e.y) e.y->Release();
+        if (e.uv) e.uv->Release();
+        if (e.texture) e.texture->Release();
+    }
+    decoderSrvCache_.clear();
+    for (auto& e : vpInputCache_) {
+        if (e.view) e.view->Release();
+        if (e.texture) e.texture->Release();
+    }
+    vpInputCache_.clear();
+}
+
+void D3DRenderer::ReleaseVideoProcessorLocked() {
+    if (vpOutputView_) { vpOutputView_->Release(); vpOutputView_ = nullptr; }
+    if (vpOutputTexture_) { vpOutputTexture_->Release(); vpOutputTexture_ = nullptr; }
+    if (videoProcessor_) { videoProcessor_->Release(); videoProcessor_ = nullptr; }
+    if (vpEnum_) { vpEnum_->Release(); vpEnum_ = nullptr; }
+    for (auto& e : vpInputCache_) {
+        if (e.view) e.view->Release();
+        if (e.texture) e.texture->Release();
+    }
+    vpInputCache_.clear();
+    vpInW_ = vpInH_ = vpOutW_ = vpOutH_ = 0;
+}
+
+bool D3DRenderer::EnsureVideoProcessorLocked(int inW, int inH) {
+    if (!videoDevice_ || !videoContext_) return false;
+    if (videoProcessor_ && vpEnum_ && vpInW_ == inW && vpInH_ == inH &&
+        vpOutW_ == windowWidth_ && vpOutH_ == windowHeight_) return true;
+    ReleaseVideoProcessorLocked();
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd = {};
+    cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cd.InputWidth = (UINT)inW;
+    cd.InputHeight = (UINT)inH;
+    cd.OutputWidth = (UINT)windowWidth_;
+    cd.OutputHeight = (UINT)windowHeight_;
+    cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&cd, &vpEnum_);
+    if (FAILED(hr)) {
+        static std::atomic<int> e1{0};
+        if (e1.fetch_add(1) < 3) LOG_ERROR("Renderer: CreateVideoProcessorEnumerator failed 0x%08X", hr);
+        return false;
+    }
+    hr = videoDevice_->CreateVideoProcessor(vpEnum_, 0, &videoProcessor_);
+    if (FAILED(hr) || !videoProcessor_) {
+        static std::atomic<int> e2{0};
+        if (e2.fetch_add(1) < 3) LOG_ERROR("Renderer: CreateVideoProcessor failed 0x%08X", hr);
+        ReleaseVideoProcessorLocked();
+        return false;
+    }
+    videoContext_->VideoProcessorSetStreamFrameFormat(videoProcessor_, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    videoContext_->VideoProcessorSetStreamAutoProcessingMode(videoProcessor_, 0, FALSE);
+    vpInW_ = inW;
+    vpInH_ = inH;
+    vpOutW_ = windowWidth_;
+    vpOutH_ = windowHeight_;
+    return true;
+}
+
+bool D3DRenderer::RenderVideoTextureLocked(ID3D11Texture2D* texture, UINT slice, int width, int height) {
+    if (!videoDevice_ || !videoContext_ || !texture || !rtv_ || !swapChain_) return false;
+    if (!EnsureVideoProcessorLocked(width, height)) return false;
+
+    VpInputEntry* entry = nullptr;
+    for (auto& e : vpInputCache_) {
+        if (e.texture == texture && e.slice == slice) { entry = &e; break; }
+    }
+    if (!entry) {
+        if (vpInputCache_.size() >= 16) {
+            for (auto& e : vpInputCache_) {
+                if (e.view) e.view->Release();
+                if (e.texture) e.texture->Release();
+            }
+            vpInputCache_.clear();
+        }
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
+        ivd.FourCC = 0;
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0;
+        ivd.Texture2D.ArraySlice = slice;
+        ID3D11VideoProcessorInputView* view = nullptr;
+        HRESULT hr = videoDevice_->CreateVideoProcessorInputView(texture, vpEnum_, &ivd, &view);
+        if (FAILED(hr) || !view) {
+            static std::atomic<int> e3{0};
+            if (e3.fetch_add(1) < 3) LOG_ERROR("Renderer: CreateVideoProcessorInputView failed 0x%08X", hr);
+            return false;
+        }
+        VpInputEntry e = {};
+        e.texture = texture;
+        e.texture->AddRef();
+        e.slice = slice;
+        e.view = view;
+        vpInputCache_.push_back(e);
+        entry = &vpInputCache_.back();
+    }
+
+    ID3D11Texture2D* backBuffer = nullptr;
+    HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    if (FAILED(hr) || !backBuffer) return false;
+    if (backBuffer != vpOutputTexture_) {
+        if (vpOutputView_) { vpOutputView_->Release(); vpOutputView_ = nullptr; }
+        if (vpOutputTexture_) { vpOutputTexture_->Release(); vpOutputTexture_ = nullptr; }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer, vpEnum_, &ovd, &vpOutputView_);
+        if (FAILED(hr) || !vpOutputView_) {
+            static std::atomic<int> e4{0};
+            if (e4.fetch_add(1) < 3) LOG_ERROR("Renderer: CreateVideoProcessorOutputView failed 0x%08X", hr);
+            backBuffer->Release();
+            return false;
+        }
+        vpOutputTexture_ = backBuffer; // keep reference until next buffer / resize
+    } else {
+        backBuffer->Release();
+    }
+
+    RECT full = { 0, 0, windowWidth_, windowHeight_ };
+    videoContext_->VideoProcessorSetOutputTargetRect(videoProcessor_, TRUE, &full);
+    RECT src = { 0, 0, width, height };
+    videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_, 0, TRUE, &src);
+
+    float videoAspect = (float)width / (float)height;
+    float windowAspect = (float)windowWidth_ / (float)windowHeight_;
+    RECT dst = { 0, 0, windowWidth_, windowHeight_ };
+    if (windowAspect > videoAspect) {
+        int w = (int)(windowHeight_ * videoAspect + 0.5f);
+        dst.left = (windowWidth_ - w) / 2;
+        dst.right = dst.left + w;
+    } else {
+        int h = (int)(windowWidth_ / videoAspect + 0.5f);
+        dst.top = (windowHeight_ - h) / 2;
+        dst.bottom = dst.top + h;
+    }
+    videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_, 0, TRUE, &dst);
+    videoContext_->VideoProcessorSetStreamAlpha(videoProcessor_, 0, FALSE, 1.0f);
+
+    // Clear letterbox bars, make sure the back buffer is not bound as an RTV.
+    float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    context_->ClearRenderTargetView(rtv_, black);
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+    stream.Enable = TRUE;
+    stream.OutputIndex = 0;
+    stream.InputFrameOrField = 0;
+    stream.pInputSurface = entry->view;
+    hr = videoContext_->VideoProcessorBlt(videoProcessor_, vpOutputView_, 0, 1, &stream);
+    if (FAILED(hr)) {
+        static std::atomic<int> e5{0};
+        if (e5.fetch_add(1) < 3) LOG_ERROR("Renderer: VideoProcessorBlt failed 0x%08X", hr);
+        return false;
+    }
+
+    HRESULT phr = swapChain_->Present(0, 0);
+    videoActive_ = true;
+    static std::atomic<int> presentLogs{0};
+    if (presentLogs.fetch_add(1) < 3) {
+        LOG_INFO("Renderer: presented %dx%d GPU texture zero-copy in %dx%d window (hr=0x%08X)",
+                 width, height, windowWidth_, windowHeight_, (unsigned)phr);
+    }
+    return true;
+}
+
+void D3DRenderer::ClearDecoderTextureCache() {
+    std::lock_guard<std::mutex> lock(renderMutex_);
+    ClearDecoderTextureCacheLocked();
+}
+
+void D3DRenderer::PresentTexture(ID3D11Texture2D* texture, UINT subresource, int width, int height) {
+    std::lock_guard<std::mutex> lock(renderMutex_);
+    if (!device_ || !context_ || !swapChain_ || !rtv_ || !texture ||
+        width <= 0 || height <= 0 || windowWidth_ <= 0 || windowHeight_ <= 0) return;
+
+    D3D11_TEXTURE2D_DESC td = {};
+    texture->GetDesc(&td);
+    if (td.Format != DXGI_FORMAT_NV12) {
+        static std::atomic<int> fmtLogs{0};
+        if (fmtLogs.fetch_add(1) < 3) LOG_ERROR("Renderer: unsupported GPU frame format %u", (unsigned)td.Format);
+        return;
+    }
+    UINT slice = td.ArraySize > 1 ? (subresource % td.ArraySize) : 0;
+
+    // Preferred zero-copy path: D3D11 Video Processor reads the decoder's
+    // D3D11_BIND_DECODER NV12 texture directly and converts/scales it on the
+    // GPU into the swap chain back buffer. No CPU copy, no shader SRV needed.
+    if (videoDevice_ && videoContext_) {
+        if (RenderVideoTextureLocked(texture, slice, width, height)) return;
+        // fall through to SRV attempt if video processor failed
+    }
+
+    DecoderSrvEntry* entry = nullptr;
+    for (auto& e : decoderSrvCache_) {
+        if (e.texture == texture && e.slice == slice) { entry = &e; break; }
+    }
+    if (!entry) {
+        if (decoderSrvCache_.size() >= 24) ClearDecoderTextureCacheLocked();
+        DecoderSrvEntry e = {};
+        e.texture = texture;
+        e.texture->AddRef();
+        e.slice = slice;
+        e.width = td.Width;
+        e.height = td.Height;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC yd = {};
+        D3D11_SHADER_RESOURCE_VIEW_DESC ud = {};
+        yd.Format = DXGI_FORMAT_R8_UNORM;
+        ud.Format = DXGI_FORMAT_R8G8_UNORM;
+        if (td.ArraySize > 1) {
+            yd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+            yd.Texture2DArray.MostDetailedMip = 0;
+            yd.Texture2DArray.MipLevels = 1;
+            yd.Texture2DArray.FirstArraySlice = slice;
+            yd.Texture2DArray.ArraySize = 1;
+            ud.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+            ud.Texture2DArray.MostDetailedMip = 0;
+            ud.Texture2DArray.MipLevels = 1;
+            ud.Texture2DArray.FirstArraySlice = slice;
+            ud.Texture2DArray.ArraySize = 1;
+        } else {
+            yd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            yd.Texture2D.MostDetailedMip = 0;
+            yd.Texture2D.MipLevels = 1;
+            ud.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            ud.Texture2D.MostDetailedMip = 0;
+            ud.Texture2D.MipLevels = 1;
+        }
+        HRESULT hr = device_->CreateShaderResourceView(texture, &yd, &e.y);
+        if (FAILED(hr)) {
+            LOG_ERROR("Renderer: GPU frame Y SRV failed: 0x%08X", hr);
+            e.texture->Release();
+            return;
+        }
+        hr = device_->CreateShaderResourceView(texture, &ud, &e.uv);
+        if (FAILED(hr)) {
+            LOG_ERROR("Renderer: GPU frame UV SRV failed: 0x%08X", hr);
+            e.y->Release(); e.texture->Release();
+            return;
+        }
+        decoderSrvCache_.push_back(e);
+        entry = &decoderSrvCache_.back();
+    }
+    float cropU = entry->width ? (float)width / (float)entry->width : 1.0f;
+    float cropV = entry->height ? (float)height / (float)entry->height : 1.0f;
+    RenderSRVs(entry->y, entry->uv, cropU, cropV, width, height);
 }
 
 void D3DRenderer::ToggleFullscreen() {
@@ -328,22 +648,45 @@ void D3DRenderer::ToggleFullscreen() {
 }
 
 void D3DRenderer::Resize(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    std::lock_guard<std::mutex> lock(renderMutex_);
     windowWidth_ = width;
     windowHeight_ = height;
+    if (!swapChain_) return;
+    // Back buffer references and video processor output dimensions are invalidated.
+    ReleaseVideoProcessorLocked();
 
-    ReleaseRenderTargetResources();
-    if (swapChain_) {
-        swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    // Release every reference to the back buffer before ResizeBuffers
+    if (context_) {
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->Flush();
     }
-    CreateRenderTargetResources();
+    ReleaseRenderTargetResources();
+    HRESULT hr = swapChain_->ResizeBuffers(0, (UINT)width, (UINT)height, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr)) {
+        LOG_ERROR("Renderer: ResizeBuffers(%dx%d) failed: 0x%08X", width, height, (unsigned)hr);
+    }
+    hr = CreateRenderTargetResources();
+    if (FAILED(hr)) {
+        LOG_ERROR("Renderer: CreateRenderTargetResources after resize failed: 0x%08X", (unsigned)hr);
+    }
 }
 
 void D3DRenderer::Shutdown() {
+    ClearDecoderTextureCacheLocked();
+    if (cropCB_) { cropCB_->Release(); cropCB_ = nullptr; }
+    ReleaseVideoProcessorLocked();
+    if (videoProcessor_) { videoProcessor_->Release(); videoProcessor_ = nullptr; }
+    if (vpEnum_) { vpEnum_->Release(); vpEnum_ = nullptr; }
+    if (videoContext_) { videoContext_->Release(); videoContext_ = nullptr; }
+    if (videoDevice_) { videoDevice_->Release(); videoDevice_ = nullptr; }
     ReleaseRenderTargetResources();
     if (nv12SRV_) { nv12SRV_->Release(); nv12SRV_ = nullptr; }
+    if (nv12SRVUV_) { nv12SRVUV_->Release(); nv12SRVUV_ = nullptr; }
     if (nv12Texture_) { nv12Texture_->Release(); nv12Texture_ = nullptr; }
     if (sampler_) { sampler_->Release(); sampler_ = nullptr; }
     if (inputLayout_) { inputLayout_->Release(); inputLayout_ = nullptr; }
+    if (vertexBuffer_) { vertexBuffer_->Release(); vertexBuffer_ = nullptr; }
     if (pixelShader_) { pixelShader_->Release(); pixelShader_ = nullptr; }
     if (vertexShader_) { vertexShader_->Release(); vertexShader_ = nullptr; }
     if (swapChain_) { swapChain_->Release(); swapChain_ = nullptr; }

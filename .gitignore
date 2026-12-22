@@ -1,5 +1,6 @@
 # Build output
 build/
+build-nmake/
 out/
 *.obj
 *.exe
@@ -26,3 +27,6 @@ cmake_install.cmake
 *.swo
 *~
 .idea/
+
+# Local dependency checkout
+vcpkg/

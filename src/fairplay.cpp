@@ -73,50 +73,45 @@ std::vector<uint8_t> FairPlayContext::ProcessSetup(const uint8_t* data, size_t l
     }
 
     uint8_t version = data[4];
-    uint8_t phase = data[7];
+    uint8_t msgType = data[5];   // 1 = setup, 2 = decrypt
+    uint8_t seq = data[6];       // 1 = setup1, 3 = setup2
 
-    LOG_INFO("FairPlay: Phase 0x%02x, version %d, length %zu", phase, version, len);
+    LOG_INFO("FairPlay: version %d, type 0x%02x, seq %d, length %zu",
+             version, msgType, seq, len);
 
     if (version != 0x03) {
         LOG_ERROR("FairPlay: Unsupported version %d (expected 3)", version);
         return {};
     }
 
-    switch (phase) {
-    case 0x01: // Phase 1: Mode query - return public key response
-    {
-        // Mode is at byte 14 in the request
+    if (msgType == 1 && seq == 1) {
+        // Setup1: mode query - return public key response (142 bytes)
         int mode = (len > 14) ? data[14] : 0;
         if (mode > 3) {
             LOG_WARN("FairPlay: Unknown mode %d, using mode 0", mode);
             mode = 0;
         }
-        LOG_INFO("FairPlay: Phase 1 (setup), mode %d", mode);
+        LOG_INFO("FairPlay: Setup1 (mode %d)", mode);
         phase_ = FPPhase::Phase1;
         phaseCount_++;
         return std::vector<uint8_t>(kReplyMessage[mode], kReplyMessage[mode] + 142);
     }
 
-    case 0x03: // Phase 3: Key exchange - return handshake response
-    {
-        LOG_INFO("FairPlay: Phase 3 (handshake), %zu bytes", len);
+    if (msgType == 1 && seq == 3) {
+        // Setup2: 164-byte key message - return header + last 20 bytes of request
+        LOG_INFO("FairPlay: Setup2 (key exchange, %zu bytes)", len);
         phase_ = FPPhase::Phase3;
         phaseCount_++;
 
-        // Store the full key message (164 bytes) for later decryption
         size_t copyLen = std::min(len, sizeof(keyMsg_));
         memcpy(keyMsg_, data, copyLen);
         keyMsgLen_ = (uint32_t)copyLen;
 
-        // Build response: 12-byte header + last 20 bytes from request
         std::vector<uint8_t> response(32);
         memcpy(response.data(), kFPHeader, 12);
-
-        // Copy bytes 144-163 from the request (last 20 bytes of 164-byte message)
-        if (len >= 164) {
-            memcpy(response.data() + 12, data + 144, 20);
+        if (len >= 20) {
+            memcpy(response.data() + 12, data + len - 20, 20);
         } else {
-            // Pad with zeros if request is shorter
             memset(response.data() + 12, 0, 20);
         }
 
@@ -124,10 +119,8 @@ std::vector<uint8_t> FairPlayContext::ProcessSetup(const uint8_t* data, size_t l
         return response;
     }
 
-    default:
-        LOG_WARN("FairPlay: Unknown phase 0x%02x", phase);
-        return {};
-    }
+    LOG_WARN("FairPlay: Unknown message type 0x%02x seq %d", msgType, seq);
+    return {};
 }
 
 bool FairPlayContext::DecryptAESKey(const uint8_t input[72], uint8_t output[16]) {

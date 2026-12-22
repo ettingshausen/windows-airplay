@@ -10,6 +10,7 @@ struct MDNSConfig {
     std::string deviceName;
     std::string macAddress;
     std::string localIP;
+    std::string publicKeyHex;  // Ed25519 public key in hex for mDNS TXT record
     uint16_t    airplayPort;
     uint16_t    raopPort;
 };

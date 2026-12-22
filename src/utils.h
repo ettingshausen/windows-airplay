@@ -19,6 +19,95 @@
 
 #pragma comment(lib, "ws2_32.lib")
 
+// Shared AirPlay device identity/capabilities (mDNS TXT + /info plist must agree)
+// Feature mask: HomeKit pairing (bit 46), transient pairing (bit 48),
+// coreutils pairing+encryption (bit 38), screen mirroring (bit 7/8), plus the
+// audio/pairing bits known to work with macOS AirPlay 2 senders.
+inline constexpr uint64_t kAirPlayFeatures = 0x527FFEE6ULL; // UxPlay working macOS/iOS 27 feature profile
+inline constexpr uint32_t kAirPlayStatusFlags = 0x4; // AudioLink
+inline constexpr const char* kAirPlayModel = "AppleTV3,2";
+inline constexpr const char* kAirPlaySourceVersion = "220.68";
+inline constexpr const char* kAirPlayPi = "2e388006-13ba-4041-9a67-25dd4a43d536";
+inline constexpr const char* kAirPlaySerial = "C8QND1EGJC78";
+inline constexpr const char* kAirPlayGid = "5dccfd20-b166-49cc-a593-6abd5f724ddb";
+inline constexpr const char* kAirPlayAccessoryMac = "8C:E9:EE:B4:15:53";
+
+inline std::string FormatAirPlayFeatures(uint64_t features) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "0x%X,0x%X",
+             (unsigned)(features & 0xFFFFFFFFULL),
+             (unsigned)(features >> 32));
+    return buf;
+}
+
+// Raw mDNS TXT record bytes (length-prefixed "key=value" entries) for _airplay._tcp
+inline std::string BuildAirPlayTxtRecord(const std::string& deviceName,
+                                         const std::string& macAddress,
+                                         const std::string& publicKeyHex) {
+    (void)deviceName;
+    std::string pk = publicKeyHex.empty()
+        ? std::string("b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7")
+        : publicKeyHex;
+    std::vector<std::pair<std::string, std::string>> kv = {
+        {"deviceid", macAddress},
+        {"features", FormatAirPlayFeatures(kAirPlayFeatures)},
+        {"pw", "false"},
+        {"flags", "0x4"},
+        {"model", kAirPlayModel},
+        {"pk", pk},
+        {"pi", kAirPlayPi},
+        {"srcvers", kAirPlaySourceVersion},
+        {"vv", "2"},
+    };
+    std::string out;
+    for (auto& [k, v] : kv) {
+        std::string entry = k + "=" + v;
+        if (entry.size() > 255) entry.resize(255);
+        out.push_back((char)entry.size());
+        out += entry;
+    }
+    return out;
+}
+
+// Raw mDNS TXT record bytes for _raop._tcp (the <MAC>@<name> service)
+inline std::string BuildRaopTxtRecord(const std::string& macAddress,
+                                     const std::string& deviceName,
+                                     const std::string& publicKeyHex) {
+    (void)deviceName;
+    std::string pk = publicKeyHex.empty()
+        ? std::string("b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7")
+        : publicKeyHex;
+    std::vector<std::pair<std::string, std::string>> kv = {
+        {"ch", "2"},
+        {"cn", "0,1,2"},
+        {"da", "true"},
+        {"et", "0,3,5"},
+        {"vv", "2"},
+        {"ft", FormatAirPlayFeatures(kAirPlayFeatures)},
+        {"am", kAirPlayModel},
+        {"md", "0,1,2"},
+        {"rhd", "5.6.0.0"},
+        {"pw", "false"},
+        {"sf", "0x4"},
+        {"sr", "44100"},
+        {"ss", "16"},
+        {"sv", "false"},
+        {"tp", "UDP"},
+        {"txtvers", "1"},
+        {"vs", kAirPlaySourceVersion},
+        {"vn", "65537"},
+        {"pk", pk},
+    };
+    std::string out;
+    for (auto& [k, v] : kv) {
+        std::string entry = k + "=" + v;
+        if (entry.size() > 255) entry.resize(255);
+        out.push_back((char)entry.size());
+        out += entry;
+    }
+    return out;
+}
+
 // Global log file for capturing all output
 inline FILE*& GetLogFile() {
     static FILE* logFile = nullptr;
@@ -27,12 +116,14 @@ inline FILE*& GetLogFile() {
 
 inline void SetLogFile(FILE* f) { GetLogFile() = f; }
 
-// Logging macros - write to both console and log file
-#define LOG_IMPL(level, fmt, ...) do { \
-    printf("[" level "] " fmt "\n", ##__VA_ARGS__); \
-    if (GetLogFile()) { fprintf(GetLogFile(), "[" level "] " fmt "\n", ##__VA_ARGS__); fflush(GetLogFile()); } \
-} while(0)
+// Flush the buffered log file (called periodically from the main loop).
+inline void FlushLogFile() {
+    if (FILE* f = GetLogFile()) fflush(f);
+}
 
+// Logging macros - once a log file is installed, log only to the buffered file.
+// Real-time threads must not block on console output / per-line disk flush.
+#define LOG_IMPL(level, fmt, ...) do { if (FILE* _logf = GetLogFile()) { fprintf(_logf, "[" level "] " fmt "\n", ##__VA_ARGS__); } else { printf("[" level "] " fmt "\n", ##__VA_ARGS__); } } while(0)
 #define LOG_INFO(fmt, ...)  LOG_IMPL("INFO",  fmt, ##__VA_ARGS__)
 #define LOG_WARN(fmt, ...)  LOG_IMPL("WARN",  fmt, ##__VA_ARGS__)
 #define LOG_ERROR(fmt, ...) LOG_IMPL("ERROR", fmt, ##__VA_ARGS__)

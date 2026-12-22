@@ -5,6 +5,8 @@
 #include <dxgi1_2.h>
 #include <stdint.h>
 #include <atomic>
+#include <mutex>
+#include <vector>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -17,8 +19,14 @@ public:
     // Initialize D3D11 device and swap chain
     bool Initialize(HWND hwnd, int width, int height);
 
-    // Present a YUV frame to the screen
+    // Present a CPU NV12 frame to the screen
     void PresentFrame(const uint8_t* yuvData, int width, int height);
+
+    // Zero-copy present of a decoded GPU NV12 texture (hardware decode path).
+    void PresentTexture(ID3D11Texture2D* texture, UINT subresource, int width, int height);
+
+    // Release cached SRVs for hardware decoder textures (on stream end).
+    void ClearDecoderTextureCache();
 
     // Toggle fullscreen
     void ToggleFullscreen();
@@ -30,6 +38,7 @@ public:
     void Resize(int width, int height);
 
     bool IsFullscreen() const { return fullscreen_; }
+    bool HasVideo() const { return videoActive_.load(); }
     HWND GetWindow() const { return hwnd_; }
 
     void Shutdown();
@@ -39,6 +48,40 @@ private:
     void ReleaseRenderTargetResources();
     HRESULT CreateNV12Texture(int width, int height);
     void CopyYUVtoTexture(const uint8_t* yuvData, int width, int height);
+    void RenderSRVs(ID3D11ShaderResourceView* y, ID3D11ShaderResourceView* uv,
+                    float cropU, float cropV, int width, int height);
+    bool RenderVideoTextureLocked(ID3D11Texture2D* texture, UINT slice, int width, int height);
+    bool EnsureVideoProcessorLocked(int inW, int inH);
+    void ReleaseVideoProcessorLocked();
+    void ClearDecoderTextureCacheLocked();
+
+    struct DecoderSrvEntry {
+        ID3D11Texture2D* texture = nullptr;
+        UINT slice = 0;
+        UINT width = 0;
+        UINT height = 0;
+        ID3D11ShaderResourceView* y = nullptr;
+        ID3D11ShaderResourceView* uv = nullptr;
+    };
+    std::vector<DecoderSrvEntry> decoderSrvCache_;
+
+    // D3D11 Video Processor: GPU NV12 -> BGRA scaling directly into the swap chain
+    struct VpInputEntry {
+        ID3D11Texture2D* texture = nullptr;
+        UINT slice = 0;
+        ID3D11VideoProcessorInputView* view = nullptr;
+    };
+    ID3D11VideoDevice* videoDevice_ = nullptr;
+    ID3D11VideoContext* videoContext_ = nullptr;
+    ID3D11VideoProcessorEnumerator* vpEnum_ = nullptr;
+    ID3D11VideoProcessor* videoProcessor_ = nullptr;
+    ID3D11VideoProcessorOutputView* vpOutputView_ = nullptr;
+    ID3D11Texture2D* vpOutputTexture_ = nullptr;
+    int vpInW_ = 0;
+    int vpInH_ = 0;
+    int vpOutW_ = 0;
+    int vpOutH_ = 0;
+    std::vector<VpInputEntry> vpInputCache_;
 
     // D3D11 objects
     ID3D11Device* device_ = nullptr;
@@ -47,10 +90,13 @@ private:
     ID3D11RenderTargetView* rtv_ = nullptr;
     ID3D11Texture2D* nv12Texture_ = nullptr;
     ID3D11ShaderResourceView* nv12SRV_ = nullptr;
+    ID3D11ShaderResourceView* nv12SRVUV_ = nullptr;
     ID3D11SamplerState* sampler_ = nullptr;
     ID3D11VertexShader* vertexShader_ = nullptr;
     ID3D11PixelShader* pixelShader_ = nullptr;
     ID3D11InputLayout* inputLayout_ = nullptr;
+    ID3D11Buffer* vertexBuffer_ = nullptr;
+    ID3D11Buffer* cropCB_ = nullptr;
 
     int windowWidth_ = 0;
     int windowHeight_ = 0;
@@ -58,4 +104,6 @@ private:
     int videoHeight_ = 0;
     bool fullscreen_ = false;
     HWND hwnd_ = nullptr;
+    std::mutex renderMutex_;
+    std::atomic<bool> videoActive_{false};
 };

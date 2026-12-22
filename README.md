@@ -1,126 +1,83 @@
 # WinAirplay - AirPlay Receiver for Windows 11
 
-## 项目概述
+WinAirplay 是一个 Windows 11 上的 AirPlay 2 接收端，让 Mac / iPad 通过“屏幕镜像”把画面投到 Windows。项目包含可交互的桌面界面、托盘驻留、分辨率缩放与全屏显示。
 
-WinAirplay 是一个在 Windows 11 上运行的 AirPlay 接收器，允许 macOS 设备通过 AirPlay 协议将屏幕镜像到 Windows 计算机。
+## 功能
 
-## 功能状态
+- **AirPlay 2 屏幕镜像**: 通过 Bonjour 广播 `_airplay._tcp` / `_raop._tcp`，支持 macOS 的屏幕镜像会话
+- **HAP 配对**: SRP-6a（3072-bit / RFC 5054）、Ed25519、X25519、HKDF-SHA512、ChaCha20-Poly1305 加密控制通道；临时配对（transient）与 PIN 配对
+- **FairPlay 与镜像视频**: `fp-setup` key 解密、镜像数据流 AES-CTR 解密、SPS/PPS 缓存
+- **H.264 解码**: 默认使用 Media Foundation H.264 Decoder MFT + D3D11VA 硬件解码（Intel Iris Xe），输出 NV12 GPU 纹理；硬件不可用时自动回退到 ffmpeg 软件解码
+- **零拷贝呈现**: 硬解帧通过 D3D11 Video Processor 直接从解码纹理缩放/色彩转换到交换链后台缓冲，不经 CPU 拷贝；软件解码路径仍支持 GPU 着色器缩放
+- **Direct3D 11 渲染**: NV12 着色器渲染，在 GPU 上等比缩放到所选窗口/全屏分辨率并自动加黑边，切换分辨率或全屏时无需重启解码管道
+- **现代桌面 UI**: 主窗口、设置页、托盘菜单、右键菜单、快捷键
+  - `Settings` 按钮 / `Ctrl+,` / 右键菜单 / 托盘菜单打开设置
+  - 分辨率可选：自动（跟随发送端）、1280×720、1920×1080、2560×1440、3840×2160，并写入 `%APPDATA%\WinAirplay\settings.ini`
+  - 解码模式可选：硬件解码（默认，D3D11VA，失败自动软件兜底）或软件解码（ffmpeg）；设置保存在同一配置文件，投屏进行中切换会在下次连接生效
+  - 选择固定分辨率时自动调整主窗口大小并适配屏幕工作区；自动模式下跟随发送端分辨率调整窗口
+  - `F11` / `Alt+Enter` / 双击视频进入或退出全屏；全屏输出分辨率默认使用当前显示器分辨率，退出后恢复用户设置
+  - 关闭主窗口时驻留系统托盘
 
-### ✅ 已实现的功能
+## 运行要求
 
-- **mDNS 服务发现**: Mac 可以发现 WinAirplay 服务
-- **RTSP 服务器**: 处理 `/info`, `/pair-setup`, `/pair-verify` 等端点
-- **H.264 视频解码**: 使用 Windows Media Foundation 进行硬件加速解码
-- **视频渲染**: 使用 Direct3D 11 渲染解码后的视频帧
-- **全屏支持**: 按 F11 进入全屏模式
-- **系统托盘**: 最小化到系统托盘
+- Windows 10 1809+ / Windows 11，Direct3D 11 显卡
+- `ffmpeg.exe` 在 `PATH` 中
+- OpenSSL 运行库 DLL 与 `WinAirplay.exe` 放在同一目录（或放在 `PATH` 中）
+- 防火墙允许 TCP 7000/7001 以及镜像数据端口
 
-### ⚠️ 已知限制
+## 运行
 
-**HAP 配对不完整**: macOS 需要完整的 HAP (HomeKit Accessory Protocol) 配对才能建立连接。当前实现提供了基本的端点支持，但缺少完整的密码学操作。
-
-完整的 HAP 配对需要：
-- SRP-6a 协议（3072-bit 素数，RFC 5054）
-- X25519 密钥交换
-- Ed25519 签名
-- ChaCha20-Poly1305 认证加密
-
-这些操作需要集成 OpenSSL 或类似的密码学库。
-
-## 构建和运行
-
-### 构建要求
-
-- Visual Studio 2022
-- CMake 3.20+
-- Windows SDK 10.0.22621.0+
-
-### 构建步骤
-
-```bash
-mkdir build
-cd build
-cmake .. -G "Visual Studio 17 2022" -A x64
-cmake --build . --config Release
+```bat
+WinAirplay.exe --ip=<本机局域网或 Tailscale IP> --pin=3939
 ```
 
-### 运行
+常用参数：
+
+- `--ip=<IP>`：绑定并广播到指定网卡地址（交互模式下也可在控制台选择网卡）
+- `--pin=<PIN>`：指定配对 PIN；与 Mac 临时配对时请使用 `3939`
+- `--res=auto|1280x720|1920x1080|2560x1440|3840x2160`：本次启动临时覆盖分辨率（也会被设置页保存）
+- `--decode=hardware|software`：本次启动临时覆盖解码模式（默认 hardware）
+- `--headless`：无窗口协议调试模式
+
+在 Mac 上打开“控制中心 → 屏幕镜像”，选择 WinAirplay 即可。若设备提示配对码，输入界面显示的 PIN（默认 `3939`）。
+
+## 构建
+
+需要 Visual Studio（C++ 桌面工作负载）、CMake 3.20+、Windows SDK，以及 vcpkg 提供的 OpenSSL / Bonjour SDK 依赖。
 
 ```bash
-build\Release\WinAirplay.exe --ip=<你的IP地址>
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
+  -DCMAKE_TOOLCHAIN_FILE="<vcpkg>/scripts/buildsystems/vcpkg.cmake"
+cmake --build build --config Release
 ```
+
+产物位于 `build\Release\WinAirplay.exe`，运行前确保 `ffmpeg.exe` 可在 `PATH` 中找到，并把 OpenSSL DLL 复制到同目录。
+
+## 界面快捷操作
+
+| 操作 | 作用 |
+| --- | --- |
+| `F11` / `Alt+Enter` / 双击视频 | 全屏 / 退出全屏 |
+| `Esc` | 退出全屏；等待界面下隐藏到托盘 |
+| `Ctrl+,` | 打开设置 |
+| 右键主窗口 / 托盘图标 | 设置、分辨率、全屏、隐藏到托盘、退出 |
+| 托盘图标双击 | 恢复主窗口 |
 
 ## 技术架构
 
-### 组件
+- `src/airplay_server.cpp`：RTSP、二进制 plist 协议、HAP 配对、FairPlay、镜像流接收与 NTP 探测
+- `src/hap_pairing.cpp`：HAP pair-setup / pair-verify 与密钥持久化
+- `src/h264_decoder.cpp`：ffmpeg 子进程解码、SPS 解析、目标分辨率切换与 SPS/PPS 缓存
+- `src/d3d_renderer.cpp`：D3D11 NV12 渲染与窗口大小变更
+- `src/main.cpp`：主窗口、等待界面、设置窗口、分辨率/全屏逻辑与托盘
+- `src/mdns_advertiser.cpp`：Bonjour mDNS 广播
 
-- **mDNS Advertiser**: 使用 Windows 原生 API 广播 AirPlay 服务
-- **RTSP Server**: 处理 AirPlay 协议的 RTSP 请求
-- **H.264 Decoder**: 使用 Media Foundation 进行硬件加速解码
-- **D3D11 Renderer**: 渲染解码后的视频帧
-- **WASAPI Output**: 音频输出
+## 已知限制
 
-### 协议流程
-
-1. Mac 通过 mDNS 发现 WinAirplay 服务
-2. Mac 连接到 RTSP 服务器并发送 `/info` 请求
-3. Mac 发送 `/pair-setup` 请求（HAP 配对开始）
-4. Mac 发送 `/pair-verify` 请求（HAP 配对验证）
-5. 配对完成后，Mac 发送屏幕镜像数据
-6. WinAirplay 解码并渲染视频
-
-## 未来工作
-
-### 完整 HAP 配对实现
-
-要实现完整的 macOS 支持，需要：
-
-1. **集成 OpenSSL 库**
-   - 使用 vcpkg 或手动集成
-   - 链接到项目
-
-2. **实现 SRP-6a 协议**
-   - 参考 andoma/libhap 的 C 实现
-   - 使用 OpenSSL 的 SRP 函数
-
-3. **实现 X25519 密钥交换**
-   - 使用 OpenSSL 的 EVP 函数
-
-4. **实现 Ed25519 签名**
-   - 使用 OpenSSL 的 EVP 函数
-
-5. **实现 ChaCha20-Poly1305**
-   - 使用 OpenSSL 的 EVP 函数
-
-### 参考实现
-
-- [andoma/libhap](https://github.com/andoma/libhap) - C 库，使用 OpenSSL
-- [d5j6/hap-cpp](https://github.com/d5j6/hap-cpp) - C++ 实现
-- [openairplay/airplay2-receiver](https://github.com/openairplay/airplay2-receiver) - Python 实现
-
-## 测试
-
-### 当前测试状态
-
-- ✅ mDNS 服务发现：Mac 可以看到 WinAirplay
-- ✅ RTSP 服务器：可以接收请求并返回响应
-- ❌ HAP 配对：缺少完整密码学支持，Mac 无法完成配对
-
-### 手动测试
-
-1. 在 Mac 上打开系统偏好设置 → 显示器
-2. 点击 AirPlay 下拉菜单
-3. 应该可以看到 WinAirplay
-4. 尝试连接（由于 HAP 配对不完整，连接会失败）
+- 音频输出仍是占位实现（视频镜像可用）
+- 长时间运行后的异常断流重连、多显示器热插拔的极端情况未做完整回归测试
+- 软件兜底依赖外部 `ffmpeg.exe`；硬件解码依赖 D3D11VA 可用（需 Intel/NVIDIA/AMD 显卡驱动正常，设备管理器中无 Code 43）
 
 ## 许可
 
-本项目使用 MIT 许可证。
-
-## 贡献
-
-欢迎贡献！特别是完整 HAP 配对实现的贡献。
-
-## 联系方式
-
-如有问题或建议，请提交 GitHub issue。
+MIT

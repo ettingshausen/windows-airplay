@@ -1,4 +1,11 @@
 cmake_minimum_required(VERSION 3.20)
+
+# vcpkg toolchain (if exists)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake")
+    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake"
+        CACHE STRING "Vcpkg toolchain file")
+endif()
+
 project(WinAirplay VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -15,6 +22,7 @@ set(SOURCES
     src/h264_decoder.cpp
     src/d3d_renderer.cpp
     src/audio_output.cpp
+    src/hap_pairing.cpp
     third_party/playfair/playfair.c
     third_party/playfair/hand_garble.c
     third_party/playfair/modified_md5.c
@@ -42,8 +50,13 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/playfair
 )
 
+# Find OpenSSL (from vcpkg)
+find_package(OpenSSL REQUIRED)
+
 # Windows libraries
 target_link_libraries(${PROJECT_NAME} PRIVATE
+    OpenSSL::SSL
+    OpenSSL::Crypto
     ws2_32          # Winsock2
     iphlpapi        # GetAdaptersInfo (for MAC address)
     bcrypt          # Windows CNG (AES)
