@@ -1159,7 +1159,7 @@ std::string AirplayServer::HandleOptions(const std::map<std::string, std::string
     std::map<std::string, std::string> extra;
     extra["Public"] = "OPTIONS, ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, "
                       "SET_PARAMETER, GET_PARAMETER, POST, GET";
-    extra["Apple-Jack-Status"] = "connected; type=digital";
+    extra["Audio-Jack-Status"] = "connected; type=digital";
 
     // Handle Apple-Challenge if present (macOS connectivity test)
     auto challengeIt = headers.find("apple-challenge");
@@ -1511,8 +1511,10 @@ void AirplayServer::PresentLoop() {
                     ? (double)(t0.QuadPart - (LONGLONG)f->timestamp) * 1000.0 / freq.QuadPart
                     : 0.0;
                 if (f->isHardware && f->texture) {
+                    renderer_.SetSourceColorSpace(f->fullRange, f->bt709);
                     renderer_.PresentTexture(f->texture, (UINT)f->textureIndex, f->width, f->height);
                 } else if (f->data) {
+                    renderer_.SetSourceColorSpace(f->fullRange, f->bt709);
                     renderer_.PresentFrame(f->data, f->width, f->height);
                 }
                 QueryPerformanceCounter(&t2);
@@ -1557,6 +1559,25 @@ void AirplayServer::PresentLoop() {
         }
     }
     LOG_INFO("Renderer: dedicated present thread stopped");
+}
+
+void AirplayServer::SetDisplayGeometry(int width, int height, int pixelWidth, int pixelHeight,
+                                       int physicalWidth, int physicalHeight) {
+    if (width <= 0 || height <= 0) return;
+    if (pixelWidth <= 0) pixelWidth = width;
+    if (pixelHeight <= 0) pixelHeight = height;
+    {
+        std::lock_guard<std::mutex> dlock(displayMutex_);
+        displayW_ = width;
+        displayH_ = height;
+        displayPixelW_ = pixelWidth;
+        displayPixelH_ = pixelHeight;
+        displayPhysicalW_ = physicalWidth;
+        displayPhysicalH_ = physicalHeight;
+    }
+    LOG_INFO("Display: advertising %dx%d pixels (%dx%d mm, %.0f PPI)",
+             pixelWidth, pixelHeight, physicalWidth, physicalHeight,
+             physicalWidth > 0 ? (double)pixelWidth * 25.4 / (double)physicalWidth : 0.0);
 }
 
 void AirplayServer::LogPerformance() {
@@ -2199,13 +2220,24 @@ std::string AirplayServer::GenerateServerInfoPlist() {
     }
     int rAudioFormats = w.AddArray(fmtRefs);
 
+    int dispW = 1920, dispH = 1080, dispWPx = 1920, dispHPx = 1080;
+    int dispWPhys = 0, dispHPhys = 0;
+    {
+        std::lock_guard<std::mutex> dlock(displayMutex_);
+        dispW = displayW_;
+        dispH = displayH_;
+        dispWPx = displayPixelW_;
+        dispHPx = displayPixelH_;
+        dispWPhys = displayPhysicalW_;
+        dispHPhys = displayPhysicalH_;
+    }
     int rDispUuid = w.AddString("e0ff8a27-6738-3d56-8a16-cc53aacee925");
-    int rDispWPhys = w.AddInt(0);
-    int rDispHPhys = w.AddInt(0);
-    int rDispW = w.AddInt(1920);
-    int rDispH = w.AddInt(1080);
-    int rDispWPx = w.AddInt(1920);
-    int rDispHPx = w.AddInt(1080);
+    int rDispWPhys = w.AddInt(dispWPhys);
+    int rDispHPhys = w.AddInt(dispHPhys);
+    int rDispW = w.AddInt(dispW);
+    int rDispH = w.AddInt(dispH);
+    int rDispWPx = w.AddInt(dispWPx);
+    int rDispHPx = w.AddInt(dispHPx);
     int rDispRot = w.AddBool(false);
     int rDispRefresh = w.AddReal(1.0 / 60.0);
     int rDispMaxFps = w.AddInt(60);

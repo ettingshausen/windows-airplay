@@ -25,17 +25,31 @@ VS_OUTPUT main(VS_INPUT input) {
 
 // NV12 to RGBA pixel shader
 static const char kPixelShader[] = R"(
-cbuffer Crop : register(b0) {
+cbuffer Params : register(b0) {
     float2 cropScale;
-    float2 cropPad;
+    float fullRange;
+    float bt709;
 };
 Texture2D<float> texY : register(t0);
 Texture2D<float2> texUV : register(t1);
 SamplerState samp : register(s0);
 
-float3 YUVtoRGB(float y, float2 uv) {
-    float u = uv.x - 0.5;
-    float v = uv.y - 0.5;
+float3 YUVtoRGB(float y, float2 uv, float fullRange, float bt709) {
+    if (fullRange < 0.5) {
+        // Studio swing 16-235 / 16-240 -> full range.
+        y = (y * 255.0 - 16.0) * (1.0 / 219.0);
+        uv = (uv * 255.0 - 128.0) * (1.0 / 224.0);
+    } else {
+        uv -= 0.5;
+    }
+    float u = uv.x;
+    float v = uv.y;
+    if (bt709 > 0.5) {
+        float r = y + 1.5748 * v;
+        float g = y - 0.187324 * u - 0.468124 * v;
+        float b = y + 1.8556 * u;
+        return float3(r, g, b);
+    }
     float r = y + 1.402 * v;
     float g = y - 0.344136 * u - 0.714136 * v;
     float b = y + 1.772 * u;
@@ -46,7 +60,7 @@ float4 main(float4 pos : SV_POSITION, float2 tex : TEXCOORD) : SV_TARGET {
     float2 st = tex * cropScale;
     float y = texY.Sample(samp, st);
     float2 uv = texUV.Sample(samp, st);
-    float3 rgb = YUVtoRGB(y, uv);
+    float3 rgb = YUVtoRGB(y, uv, fullRange, bt709);
     return float4(rgb, 1.0);
 }
 )";
@@ -287,10 +301,12 @@ void D3DRenderer::RenderSRVs(ID3D11ShaderResourceView* y, ID3D11ShaderResourceVi
     if (!device_ || !context_ || !swapChain_ || !rtv_ || !y || !uv ||
         width <= 0 || height <= 0 || windowWidth_ <= 0 || windowHeight_ <= 0) return;
 
+    const bool fullRange = sourceFullRange_.load();
+    const bool bt709 = sourceBt709_.load();
     if (cropCB_) {
         D3D11_MAPPED_SUBRESOURCE cm = {};
         if (SUCCEEDED(context_->Map(cropCB_, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm))) {
-            float vals[4] = { cropU, cropV, 0.0f, 0.0f };
+            float vals[4] = { cropU, cropV, fullRange ? 1.0f : 0.0f, bt709 ? 1.0f : 0.0f };
             memcpy(cm.pData, vals, sizeof(vals));
             context_->Unmap(cropCB_, 0);
         }
@@ -401,6 +417,7 @@ void D3DRenderer::ReleaseVideoProcessorLocked() {
     }
     vpInputCache_.clear();
     vpInW_ = vpInH_ = vpOutW_ = vpOutH_ = 0;
+    vpColorSet_ = false;
 }
 
 bool D3DRenderer::EnsureVideoProcessorLocked(int inW, int inH) {
@@ -499,6 +516,33 @@ bool D3DRenderer::RenderVideoTextureLocked(ID3D11Texture2D* texture, UINT slice,
     RECT src = { 0, 0, width, height };
     videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_, 0, TRUE, &src);
 
+    // Explicitly configure color conversion. Driver defaults for NV12 can
+    // assume studio range (16-235), clipping full-range (0-255) screen content.
+    const bool fullRange = sourceFullRange_.load();
+    const bool bt709 = sourceBt709_.load();
+    if (!vpColorSet_ || vpFullRange_ != fullRange || vpBt709_ != bt709) {
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs = {};
+        inCs.Usage = 0;
+        inCs.RGB_Range = 0;
+        inCs.YCbCr_Matrix = bt709 ? 1 : 0;
+        inCs.YCbCr_xvYCC = 0;
+        inCs.Nominal_Range = fullRange
+            ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+            : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        videoContext_->VideoProcessorSetStreamColorSpace(videoProcessor_, 0, &inCs);
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs = {};
+        outCs.Usage = 0;
+        outCs.RGB_Range = 0; // full-range 0-255 RGB back buffer
+        outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        videoContext_->VideoProcessorSetOutputColorSpace(videoProcessor_, &outCs);
+        vpColorSet_ = true;
+        vpFullRange_ = fullRange;
+        vpBt709_ = bt709;
+        LOG_INFO("Renderer: video processor color %s %s -> RGB full",
+                 fullRange ? "full-range" : "limited-range",
+                 bt709 ? "BT.709" : "BT.601");
+    }
+
     float videoAspect = (float)width / (float)height;
     float windowAspect = (float)windowWidth_ / (float)windowHeight_;
     RECT dst = { 0, 0, windowWidth_, windowHeight_ };
@@ -544,6 +588,11 @@ bool D3DRenderer::RenderVideoTextureLocked(ID3D11Texture2D* texture, UINT slice,
 void D3DRenderer::ClearDecoderTextureCache() {
     std::lock_guard<std::mutex> lock(renderMutex_);
     ClearDecoderTextureCacheLocked();
+}
+
+void D3DRenderer::SetSourceColorSpace(bool fullRange, bool bt709) {
+    sourceFullRange_.store(fullRange);
+    sourceBt709_.store(bt709);
 }
 
 void D3DRenderer::PresentTexture(ID3D11Texture2D* texture, UINT subresource, int width, int height) {

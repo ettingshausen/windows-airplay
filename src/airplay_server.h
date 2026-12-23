@@ -38,6 +38,10 @@ public:
 
     // Log the latest pipeline cadence windows (call from the UI/main thread).
     void LogPerformance();
+
+    // Advertised AirPlay display geometry (used for Retina/HiDPI panel emulation).
+    void SetDisplayGeometry(int width, int height, int pixelWidth, int pixelHeight,
+                            int physicalWidth, int physicalHeight);
     void SetAudioCallback(AudioDataCallback cb) { audioCallback_ = cb; }
 
     // Access components
@@ -108,6 +112,15 @@ private:
                                    const std::string& session = "",
                                    const std::map<std::string, std::string>& extraHeaders = {},
                                    const std::string& body = "");
+
+    // Advertised display geometry (protected by displayMutex_)
+    std::mutex displayMutex_;
+    int displayW_ = 1920;
+    int displayH_ = 1080;
+    int displayPixelW_ = 1920;
+    int displayPixelH_ = 1080;
+    int displayPhysicalW_ = 0;
+    int displayPhysicalH_ = 0;
 
     // State
     uint16_t port_ = 7000;

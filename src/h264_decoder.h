@@ -27,6 +27,8 @@ struct DecodedFrame {
     int stride = 0;
     int64_t timestamp = 0;      // Presentation timestamp in 100ns units
     bool isHardware = false;    // True if data is a D3D11 texture pointer
+    bool fullRange = true;      // Source YUV range: true = 0-255, false = 16-235
+    bool bt709 = true;          // Source YUV matrix: true = BT.709, false = BT.601
     ID3D11Texture2D* texture = nullptr;  // Non-null for hardware decoded frames
     int textureIndex = 0;
 
@@ -150,6 +152,9 @@ private:
     bool feedActive_ = false;
     std::atomic<int> outWidth_{0};
     std::atomic<int> outHeight_{0};
+    std::atomic<bool> sourceFullRange_{true};
+    std::atomic<bool> sourceBt709_{true};
+    std::atomic<bool> colorInfoLogged_{false};
     std::atomic<int> targetWidth_{0};
     std::atomic<int> targetHeight_{0};
     std::atomic<uint64_t> droppedFrames_{0};
