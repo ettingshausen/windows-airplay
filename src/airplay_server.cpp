@@ -1511,8 +1511,10 @@ void AirplayServer::PresentLoop() {
                     ? (double)(t0.QuadPart - (LONGLONG)f->timestamp) * 1000.0 / freq.QuadPart
                     : 0.0;
                 if (f->isHardware && f->texture) {
+                    renderer_.SetSourceColorSpace(f->fullRange, f->bt709);
                     renderer_.PresentTexture(f->texture, (UINT)f->textureIndex, f->width, f->height);
                 } else if (f->data) {
+                    renderer_.SetSourceColorSpace(f->fullRange, f->bt709);
                     renderer_.PresentFrame(f->data, f->width, f->height);
                 }
                 QueryPerformanceCounter(&t2);

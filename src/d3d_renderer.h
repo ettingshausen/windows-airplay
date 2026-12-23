@@ -25,6 +25,9 @@ public:
     // Zero-copy present of a decoded GPU NV12 texture (hardware decode path).
     void PresentTexture(ID3D11Texture2D* texture, UINT subresource, int width, int height);
 
+    // Source NV12 color properties from the H.264 SPS (range + YUV matrix).
+    void SetSourceColorSpace(bool fullRange, bool bt709);
+
     // Release cached SRVs for hardware decoder textures (on stream end).
     void ClearDecoderTextureCache();
 
@@ -81,6 +84,9 @@ private:
     int vpInH_ = 0;
     int vpOutW_ = 0;
     int vpOutH_ = 0;
+    bool vpColorSet_ = false;
+    bool vpFullRange_ = true;
+    bool vpBt709_ = true;
     std::vector<VpInputEntry> vpInputCache_;
 
     // D3D11 objects
@@ -104,6 +110,8 @@ private:
     int videoHeight_ = 0;
     bool fullscreen_ = false;
     HWND hwnd_ = nullptr;
+    std::atomic<bool> sourceFullRange_{true};
+    std::atomic<bool> sourceBt709_{true};
     std::mutex renderMutex_;
     std::atomic<bool> videoActive_{false};
 };

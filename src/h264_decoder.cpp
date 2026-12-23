@@ -255,6 +255,8 @@ bool H264Decoder::DecodeHardwareFrameLocked(const uint8_t* data, size_t len) {
                         frame->stride = 0;
                         frame->data = nullptr;
                         frame->isHardware = true;
+                        frame->fullRange = sourceFullRange_.load();
+                        frame->bt709 = sourceBt709_.load();
                         frame->texture = tex; // owns the reference returned by GetResource
                         frame->textureIndex = (int)sub;
                         frame->timestamp = (int64_t)qpc.QuadPart;
@@ -496,7 +498,17 @@ private:
     size_t bitPos_ = 0;
 };
 
-bool ParseH264SPS(const uint8_t* nal, size_t len, int& width, int& height) {
+struct H264ColorInfo {
+    bool fullRange = true;
+    bool videoSignalTypePresent = false;
+    bool colourDescriptionPresent = false;
+    int colourPrimaries = 2;
+    int transferCharacteristics = 2;
+    int matrixCoefficients = 2;
+};
+
+bool ParseH264SPS(const uint8_t* nal, size_t len, int& width, int& height,
+                  H264ColorInfo* color = nullptr) {
     if (len < 4) return false;
     // Remove emulation prevention bytes (00 00 03 -> 00 00)
     std::vector<uint8_t> rbsp;
@@ -565,7 +577,37 @@ bool ParseH264SPS(const uint8_t* nal, size_t len, int& width, int& height) {
     int frameHeightUnits = (2 - frameMbsOnly);
     width = (picWidthMbsMinus1 + 1) * 16 - (cropLeft + cropRight) * subWidthC;
     height = frameHeightUnits * (picHeightMapUnitsMinus1 + 1) * 16 - (cropTop + cropBottom) * subHeightC * frameHeightUnits;
-    return width > 0 && height > 0 && width <= 16384 && height <= 16384;
+    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+
+    if (color) {
+        H264ColorInfo ci;
+        // VUI parameters start right after frame cropping.
+        if (br.ReadBit()) { // vui_parameters_present_flag
+            if (br.ReadBit()) { // aspect_ratio_info_present_flag
+                int aspectRatioIdc = br.ReadBits(8);
+                if (aspectRatioIdc == 255) {
+                    br.ReadBits(16); // sar_width
+                    br.ReadBits(16); // sar_height
+                }
+            }
+            if (br.ReadBit()) { // overscan_info_present_flag
+                br.ReadBit();   // overscan_appropriate_flag
+            }
+            if (br.ReadBit()) { // video_signal_type_present_flag
+                ci.videoSignalTypePresent = true;
+                br.ReadBits(3); // video_format
+                ci.fullRange = br.ReadBit() != 0; // video_full_range_flag
+                if (br.ReadBit()) { // colour_description_present_flag
+                    ci.colourDescriptionPresent = true;
+                    ci.colourPrimaries = (int)br.ReadBits(8);
+                    ci.transferCharacteristics = (int)br.ReadBits(8);
+                    ci.matrixCoefficients = (int)br.ReadBits(8);
+                }
+            }
+        }
+        *color = ci;
+    }
+    return true;
 }
 } // namespace
 
@@ -651,6 +693,8 @@ void H264Decoder::ReaderLoop() {
         frame->data = buf; // buffer ownership moves directly to the frame (no extra copy)
         frame->timestamp = (int64_t)doneQpc.QuadPart; // QPC ticks when decode completed
         frame->isHardware = false;
+        frame->fullRange = sourceFullRange_.load();
+        frame->bt709 = sourceBt709_.load();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // Small bounded FIFO for the dedicated render thread. In normal
@@ -703,6 +747,8 @@ void H264Decoder::ReaderLoop() {
 // Updates native resolution + SPS/PPS cache. Caller holds writeMutex_.
 static void ScanStream(const uint8_t* data, size_t len,
                        std::atomic<int>& outW, std::atomic<int>& outH,
+                       std::atomic<bool>& outFullRange, std::atomic<bool>& outBt709,
+                       std::atomic<bool>& colorLogged,
                        std::vector<uint8_t>& cachedSps,
                        std::vector<uint8_t>& cachedPps,
                        std::vector<uint8_t>& cachedSpsPps) {
@@ -725,11 +771,45 @@ static void ScanStream(const uint8_t* data, size_t len,
         }
         if (nalType == 7) {
             int w = 0, h = 0;
-            if (ParseH264SPS(data + nalStart + 1, nalEnd - nalStart - 1, w, h)) {
+            H264ColorInfo colorInfo;
+            if (ParseH264SPS(data + nalStart + 1, nalEnd - nalStart - 1, w, h, &colorInfo)) {
                 if (outW.load() != w || outH.load() != h) {
                     LOG_INFO("H264: SPS resolution %dx%d", w, h);
                     outW.store(w);
                     outH.store(h);
+                }
+                bool fullRange = outFullRange.load();
+                bool bt709 = outBt709.load();
+                if (colorInfo.videoSignalTypePresent) {
+                    fullRange = colorInfo.fullRange;
+                    if (colorInfo.colourDescriptionPresent) {
+                        if (colorInfo.matrixCoefficients == 1 ||
+                            colorInfo.matrixCoefficients == 9 ||
+                            colorInfo.matrixCoefficients == 10) {
+                            bt709 = true;
+                        } else if (colorInfo.matrixCoefficients == 5 ||
+                                   colorInfo.matrixCoefficients == 6) {
+                            bt709 = false;
+                        } else {
+                            bt709 = h >= 720;
+                        }
+                    } else {
+                        bt709 = h >= 720;
+                    }
+                    outFullRange.store(fullRange);
+                    outBt709.store(bt709);
+                }
+                if (!colorLogged.exchange(true)) {
+                    LOG_INFO("H264: SPS color: signal=%d full_range=%d desc=%d "
+                             "primaries=%d transfer=%d matrix=%d -> %s %s",
+                             colorInfo.videoSignalTypePresent ? 1 : 0,
+                             colorInfo.fullRange ? 1 : 0,
+                             colorInfo.colourDescriptionPresent ? 1 : 0,
+                             colorInfo.colourPrimaries,
+                             colorInfo.transferCharacteristics,
+                             colorInfo.matrixCoefficients,
+                             fullRange ? "full-range" : "limited-range",
+                             bt709 ? "BT.709" : "BT.601");
                 }
             }
             cachedSps.assign({0, 0, 0, 1});
@@ -785,7 +865,9 @@ bool H264Decoder::FeedData(const uint8_t* data, size_t len, int64_t timestamp) {
     std::lock_guard<std::mutex> lock(writeMutex_);
     if (!initialized_) return false;
 
-    ScanStream(data, len, outWidth_, outHeight_, cachedSps_, cachedPps_, cachedSpsPps_);
+    ScanStream(data, len, outWidth_, outHeight_,
+               sourceFullRange_, sourceBt709_, colorInfoLogged_,
+               cachedSps_, cachedPps_, cachedSpsPps_);
     framesFed_.fetch_add(1);
 
     if (requestedMode_.load() == 0 && !hwFallbackActive_.load()) {
@@ -854,6 +936,9 @@ void H264Decoder::PrepareForNewStream() {
     std::lock_guard<std::mutex> lock(writeMutex_);
     if (!initialized_) return;
     framesFed_.store(0);
+    sourceFullRange_.store(true);
+    sourceBt709_.store(true);
+    colorInfoLogged_.store(false);
     hwFallbackActive_.store(false);
     ReleaseHardwareDecoderLocked();
     StopFfmpegLocked();
