@@ -7,7 +7,8 @@
 
 // Bonjour dnssd.dll declarations
 typedef struct _DNSServiceRef_t* DNSServiceRef;
-typedef struct _TXTRecordRef_t* TXTRecordRef;
+// Bonjour's TXTRecordRef is a 16-byte value type, not a pointer.
+typedef struct _TXTRecordRef_t { char PrivateData[16]; } TXTRecordRef;
 typedef uint32_t DNSServiceFlags;
 typedef int32_t DNSServiceErrorType;
 

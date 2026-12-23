@@ -41,26 +41,8 @@ static const COLORREF kMuted = RGB(137, 153, 174);
 static const COLORREF kAccent = RGB(79, 168, 255);
 static const COLORREF kPin = RGB(255, 209, 102);
 
-// Resolution choices. Index 0 follows the sender; others scale decoder output.
-struct ResolutionPreset {
-    const wchar_t* name;
-    const wchar_t* detail;
-    const wchar_t* tag;
-    const wchar_t* key;
-    int w;
-    int h;
-};
-static const ResolutionPreset kPresets[] = {
-    { L"Auto (from sender)", L"Follows the sender's resolution and fits the window", L"Native source", L"auto", 0, 0 },
-    { L"1280 × 720",    L"Scales video to 1280 × 720 and resizes the window",   L"HD",      L"1280x720",  1280, 720 },
-    { L"1920 × 1080",   L"Scales video to 1920 × 1080 and resizes the window",  L"Full HD", L"1920x1080", 1920, 1080 },
-    { L"2560 × 1440",   L"Scales video to 2560 × 1440 and resizes the window",  L"QHD",     L"2560x1440", 2560, 1440 },
-    { L"3840 × 2160",   L"Scales video to 3840 × 2160 and resizes the window",  L"4K UHD",  L"3840x2160", 3840, 2160 },
-};
-static const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
-
-static int g_resIndex = 0;
 static int g_decodeMode = 0; // 0 = hardware (default, software fallback), 1 = software
+static int g_hiDpiMode = 1; // 1 = HiDPI Retina panel (default), 0 = native display geometry
 static int g_lastAutoW = 0;
 static int g_lastAutoH = 0;
 
@@ -69,7 +51,6 @@ static DWORD g_windowedStyle = 0;
 static DWORD g_windowedExStyle = 0;
 static RECT g_savedWindowRect = {};
 static bool g_wasZoomed = false;
-static int g_fullscreenEntryRes = -1;
 
 // Waiting-screen interaction state
 static RECT g_mainSettingsRect = {};
@@ -78,13 +59,13 @@ static bool g_mainTracking = false;
 
 // Settings window state
 static HWND g_settingsHwnd = nullptr;
-static int g_settingsPending = 0;
 static int g_settingsPendingDecode = 0;
-static int g_settingsHoverOpt = -1;
+static int g_settingsPendingDisplay = 1;
+static int g_settingsHoverDisplay = -1;
 static int g_settingsHoverDecode = -1;
 static int g_settingsHoverBtn = 0;   // 1 = apply, 2 = cancel
 static bool g_settingsTracking = false;
-static RECT g_settingsOptRects[kPresetCount] = {};
+static RECT g_settingsDisplayRects[2] = {};
 static RECT g_settingsDecodeRects[2] = {};
 static RECT g_settingsApplyRect = {};
 static RECT g_settingsCancelRect = {};
@@ -97,7 +78,6 @@ enum : UINT {
     IDM_SETTINGS = 2003,
     IDM_FULLSCREEN = 2004,
     IDM_MINIMIZE = 2005,
-    IDM_RES_BASE = 2010,
 };
 
 // Forward declarations
@@ -243,51 +223,29 @@ static std::wstring GetSettingsPath() {
     return dir + L"\\settings.ini";
 }
 
-static int FindResolutionIndex(const std::wstring& key) {
-    for (int i = 0; i < kPresetCount; i++) {
-        if (key == kPresets[i].key) return i;
-    }
-    return -1;
-}
-
 static void LoadSettings() {
     std::wstring path = GetSettingsPath();
     if (path.empty()) return;
-    wchar_t buf[64] = {};
-    GetPrivateProfileStringW(L"video", L"resolution", L"auto", buf, 64, path.c_str());
-    int idx = FindResolutionIndex(buf);
-    if (idx >= 0) g_resIndex = idx;
     wchar_t dbuf[32] = {};
     GetPrivateProfileStringW(L"video", L"decode", L"hardware", dbuf, 32, path.c_str());
     g_decodeMode = (wcscmp(dbuf, L"software") == 0) ? 1 : 0;
-    LOG_INFO("Settings: resolution '%ls' (index %d), decode=%ls", buf, g_resIndex, dbuf);
+    wchar_t hbuf[32] = {};
+    GetPrivateProfileStringW(L"video", L"HiDPI", L"enabled", hbuf, 32, path.c_str());
+    g_hiDpiMode = (wcscmp(hbuf, L"disabled") == 0) ? 0 : 1;
+    LOG_INFO("Settings: decode=%ls, HiDPI=%ls", dbuf, hbuf);
 }
 
 static void SaveSettings() {
     std::wstring path = GetSettingsPath();
     if (path.empty()) return;
-    WritePrivateProfileStringW(L"video", L"resolution", kPresets[g_resIndex].key, path.c_str());
     WritePrivateProfileStringW(L"video", L"decode", g_decodeMode == 1 ? L"software" : L"hardware", path.c_str());
-    LOG_INFO("Settings: saved resolution index %d, decode=%s", g_resIndex, g_decodeMode == 1 ? "software" : "hardware");
+    WritePrivateProfileStringW(L"video", L"HiDPI", g_hiDpiMode == 1 ? L"enabled" : L"disabled", path.c_str());
+    LOG_INFO("Settings: saved decode=%s, HiDPI=%s",
+             g_decodeMode == 1 ? "software" : "hardware", g_hiDpiMode == 1 ? "enabled" : "disabled");
 }
 
-// ---------- Resolution + window sizing ----------
-static void GetDesiredClientSize(int idx, int& w, int& h) {
-    idx = std::clamp(idx, 0, kPresetCount - 1);
-    if (kPresets[idx].w > 0) {
-        w = kPresets[idx].w;
-        h = kPresets[idx].h;
-        return;
-    }
-    if (g_server && g_server->GetDecoder()) {
-        int sw = g_server->GetDecoder()->GetSourceWidth();
-        int sh = g_server->GetDecoder()->GetSourceHeight();
-        if (sw > 0 && sh > 0) { w = sw; h = sh; return; }
-    }
-    w = kDefaultWidth;
-    h = kDefaultHeight;
-}
 
+// ---------- Window sizing / display / decode ----------
 static void ResizeMainWindowToClient(int videoW, int videoH) {
     if (!g_hWnd || videoW <= 0 || videoH <= 0 || g_fullscreen) return;
     if (IsZoomed(g_hWnd)) ShowWindow(g_hWnd, SW_RESTORE);
@@ -320,25 +278,25 @@ static void ResizeMainWindowToClient(int videoW, int videoH) {
              videoW, videoH, clientW, clientH, outerW, outerH);
 }
 
-static void ApplyResolutionIndex(int idx, bool persist, bool resizeWindow) {
-    if (idx < 0 || idx >= kPresetCount) idx = 0;
-    g_resIndex = idx;
-    // The decoder always outputs native stream resolution; the D3D renderer
-    // scales it into the selected window/fullscreen resolution on the GPU.
-    // This keeps live video running when the size changes (no pipeline restart).
-    if (persist) SaveSettings();
-    if (resizeWindow && !g_fullscreen && g_hWnd) {
-        int w = 0, h = 0;
-        GetDesiredClientSize(idx, w, h);
-        if (idx == 0 && g_server) {
-            g_lastAutoW = g_server->GetDecoder()->GetSourceWidth();
-            g_lastAutoH = g_server->GetDecoder()->GetSourceHeight();
+static void ApplyDisplayMode(int mode, bool persist) {
+    g_hiDpiMode = (mode == 1) ? 1 : 0;
+    if (g_server) {
+        if (g_hiDpiMode) {
+            // Present a 13-inch 3200x1800 Retina panel. macOS then exposes
+            // scaled HiDPI modes (e.g. 1600x900, 1280x720) in its Displays UI.
+            g_server->SetDisplayGeometry(3200, 1800, 3200, 1800, 287, 162);
         } else {
-            g_lastAutoW = 0;
-            g_lastAutoH = 0;
+            MonitorMetrics mm;
+            int w = 1920, h = 1080;
+            if (QueryMonitor(g_hWnd, mm)) {
+                if (mm.modeW > 0) w = mm.modeW;
+                if (mm.modeH > 0) h = mm.modeH;
+            }
+            g_server->SetDisplayGeometry(w, h, w, h, 0, 0);
         }
-        ResizeMainWindowToClient(w, h);
     }
+    if (persist) SaveSettings();
+    if (g_hWnd) InvalidateRect(g_hWnd, nullptr, FALSE);
 }
 
 static void ApplyDecodeMode(int mode, bool persist) {
@@ -363,7 +321,6 @@ static void EnterFullscreen() {
     GetWindowRect(g_hWnd, &g_savedWindowRect);
     g_wasZoomed = IsZoomed(g_hWnd) != FALSE;
     g_fullscreen = true;
-    g_fullscreenEntryRes = g_resIndex;
 
     DWORD newStyle = (g_windowedStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |
                                            WS_MAXIMIZEBOX | WS_SYSMENU)) | WS_POPUP | WS_VISIBLE;
@@ -384,35 +341,18 @@ static void ExitFullscreen() {
     SetWindowLongPtrW(g_hWnd, GWL_STYLE, g_windowedStyle);
     SetWindowLongPtrW(g_hWnd, GWL_EXSTYLE, g_windowedExStyle);
 
-    int pref = std::clamp(g_resIndex, 0, kPresetCount - 1);
-
     bool wasZoomed = g_wasZoomed;
-    if (pref != g_fullscreenEntryRes) {
-        int w = 0, h = 0;
-        GetDesiredClientSize(pref, w, h);
-        if (pref == 0 && g_server) {
-            g_lastAutoW = g_server->GetDecoder()->GetSourceWidth();
-            g_lastAutoH = g_server->GetDecoder()->GetSourceHeight();
-        } else {
-            g_lastAutoW = 0;
-            g_lastAutoH = 0;
-        }
-        ResizeMainWindowToClient(w, h);
-        wasZoomed = false;
-    } else {
-        RECT r = g_savedWindowRect;
-        if (r.right <= r.left || r.bottom <= r.top) {
-            r = { 100, 100, 100 + kDefaultWidth, 100 + kDefaultHeight };
-            AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
-        }
-        SetWindowPos(g_hWnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_NOZORDER | SWP_FRAMECHANGED);
-        if (pref == 0 && g_server) {
-            g_lastAutoW = g_server->GetDecoder()->GetSourceWidth();
-            g_lastAutoH = g_server->GetDecoder()->GetSourceHeight();
-        }
+    RECT r = g_savedWindowRect;
+    if (r.right <= r.left || r.bottom <= r.top) {
+        r = { 100, 100, 100 + kDefaultWidth, 100 + kDefaultHeight };
+        AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
     }
-    g_fullscreenEntryRes = -1;
+    SetWindowPos(g_hWnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_FRAMECHANGED);
+    if (g_server) {
+        g_lastAutoW = g_server->GetDecoder()->GetSourceWidth();
+        g_lastAutoH = g_server->GetDecoder()->GetSourceHeight();
+    }
     g_wasZoomed = false;
     ShowWindow(g_hWnd, SW_SHOW);
     if (wasZoomed) ShowWindow(g_hWnd, SW_MAXIMIZE);
@@ -445,13 +385,6 @@ static void ShowAppMenu(HWND hwnd, POINT pt, bool fromTray) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Settings...\tCtrl+,");
-    HMENU resMenu = CreatePopupMenu();
-    for (int i = 0; i < kPresetCount; i++) {
-        AppendMenuW(resMenu, MF_STRING, IDM_RES_BASE + i, kPresets[i].name);
-    }
-    CheckMenuRadioItem(resMenu, IDM_RES_BASE, IDM_RES_BASE + kPresetCount - 1,
-                       IDM_RES_BASE + std::clamp(g_resIndex, 0, kPresetCount - 1), MF_BYCOMMAND);
-    AppendMenuW(menu, MF_POPUP, (UINT_PTR)resMenu, L"Video resolution");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_fullscreen ? MF_CHECKED : 0), IDM_FULLSCREEN,
                 g_fullscreen ? L"Exit fullscreen\tF11" : L"Fullscreen\tF11");
@@ -476,11 +409,11 @@ static std::wstring FormatPin(const std::string& pin) {
     return w;
 }
 
-static int SettingsHitTest(POINT pt, int* outOpt, int* outDecode) {
-    if (outOpt) {
-        *outOpt = -1;
-        for (int i = 0; i < kPresetCount; i++) {
-            if (PtInRect(&g_settingsOptRects[i], pt)) { *outOpt = i; break; }
+static int SettingsHitTest(POINT pt, int* outDisplay, int* outDecode) {
+    if (outDisplay) {
+        *outDisplay = -1;
+        for (int i = 0; i < 2; i++) {
+            if (PtInRect(&g_settingsDisplayRects[i], pt)) { *outDisplay = i; break; }
         }
     }
     if (outDecode) {
@@ -520,7 +453,7 @@ static void PaintSettingsWindow(HWND hwnd, HDC hdc) {
     DrawTextIn(mem, L"WinAirplay Settings", RECT{ mx + P(54), P(18), right, P(48) },
                fTitle, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     HFONT fSub = CreateUiFont(P(12), FW_NORMAL);
-    DrawTextIn(mem, L"Video output, decoding and window", RECT{ mx + P(54), P(48), right, P(68) },
+    DrawTextIn(mem, L"Display scaling and decoding", RECT{ mx + P(54), P(48), right, P(68) },
                fSub, kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     DrawHLine(mem, mx, right, P(86), RGB(27, 38, 54));
 
@@ -570,33 +503,10 @@ static void PaintSettingsWindow(HWND hwnd, HDC hdc) {
         }
     };
 
-    // Resolution section
-    DrawTextIn(mem, L"Video resolution", RECT{ mx, P(99), right, P(121) },
-               fSection, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    DrawTextIn(mem, L"Auto follows the sender. Fixed sizes scale the video and resize the window.",
-               RECT{ mx, P(121), right, P(141) }, fDesc, kMuted,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    int rowH = P(46);
-    int gap = P(6);
-    int y = P(148);
-    int srcW = (g_server && g_server->GetDecoder()) ? g_server->GetDecoder()->GetSourceWidth() : 0;
-    int srcH = (g_server && g_server->GetDecoder()) ? g_server->GetDecoder()->GetSourceHeight() : 0;
-    for (int i = 0; i < kPresetCount; i++) {
-        RECT r = { mx, y, right, y + rowH };
-        g_settingsOptRects[i] = r;
-        std::wstring note = kPresets[i].tag;
-        if (i == 0 && srcW > 0 && srcH > 0) {
-            note = L"Source " + std::to_wstring(srcW) + L" × " + std::to_wstring(srcH);
-        }
-        drawOptionRow(r, kPresets[i].name, kPresets[i].detail, note,
-                      i == g_settingsPending, i == g_settingsHoverOpt);
-        y += rowH + gap;
-    }
-
     // Display / fullscreen info strip
     MonitorMetrics mm;
     bool haveMon = QueryMonitor(g_hWnd ? g_hWnd : hwnd, mm);
-    int infoY = P(414);
+    int infoY = P(100);
     int infoH = P(50);
     RECT info = { mx, infoY, right, infoY + infoH };
     DrawRounded(mem, info, P(10), RGB(13, 19, 30), RGB(28, 40, 58), 1);
@@ -629,13 +539,36 @@ static void PaintSettingsWindow(HWND hwnd, HDC hdc) {
                RECT{ info.left + P(52), info.top + P(25), info.right - P(18), info.top + P(43) },
                fInfoSub, kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+    const int rowH = P(46);
+    const int gap = P(6);
+
+    // Display scaling (HiDPI) section
+    DrawTextIn(mem, L"Display scaling (HiDPI)", RECT{ mx, P(166), right, P(188) },
+               fSection, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextIn(mem, L"Retina emulation adds scaled HiDPI modes (1600×900, 1280×720) to macOS Displays.",
+               RECT{ mx, P(188), right, P(208) }, fDesc, kMuted,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    int y = P(216);
+    for (int i = 0; i < 2; i++) {
+        RECT r = { mx, y, right, y + rowH };
+        g_settingsDisplayRects[i] = r;
+        std::wstring name = (i == 0) ? L"HiDPI Retina (3200 × 1800)" : L"Native display";
+        std::wstring detail = (i == 0)
+            ? L"13-inch Retina panel (287 × 162 mm); Mac offers scaled UI modes"
+            : L"Original mirroring at the Windows display's pixel resolution";
+        std::wstring note = (i == 0) ? L"Recommended" : L"Classic";
+        drawOptionRow(r, name, detail, note,
+                      i == g_settingsPendingDisplay, i == g_settingsHoverDisplay);
+        y += rowH + gap;
+    }
+
     // Decode section
-    DrawTextIn(mem, L"Video decoding", RECT{ mx, P(482), right, P(504) },
+    DrawTextIn(mem, L"Video decoding", RECT{ mx, P(330), right, P(352) },
                fSection, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     DrawTextIn(mem, L"Hardware decodes on the GPU with zero-copy textures and falls back to software.",
-               RECT{ mx, P(504), right, P(524) }, fDesc, kMuted,
+               RECT{ mx, P(352), right, P(372) }, fDesc, kMuted,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    y = P(532);
+    y = P(380);
     for (int i = 0; i < 2; i++) {
         RECT r = { mx, y, right, y + rowH };
         g_settingsDecodeRects[i] = r;
@@ -650,9 +583,9 @@ static void PaintSettingsWindow(HWND hwnd, HDC hdc) {
     }
 
     // Footer
-    DrawHLine(mem, mx, right, P(648), RGB(26, 36, 51));
+    DrawHLine(mem, mx, right, P(494), RGB(26, 36, 51));
     int btnH = P(40);
-    int btnY = P(666);
+    int btnY = P(512);
     HFONT fBtn = CreateUiFont(P(12), FW_SEMIBOLD);
     HFONT fHint = CreateUiFont(P(11), FW_NORMAL);
 
@@ -671,7 +604,7 @@ static void PaintSettingsWindow(HWND hwnd, HDC hdc) {
     DrawTextIn(mem, L"Cancel", cancel, fBtn, RGB(216, 225, 238),
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    DrawTextIn(mem, L"Decode changes apply on the next connection while streaming.",
+    DrawTextIn(mem, L"Display and decode changes apply on the next connection.",
                RECT{ mx, btnY, cancel.left - P(12), btnY + btnH },
                fHint, RGB(111, 128, 150), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -686,8 +619,7 @@ static void PaintSettingsWindow(HWND hwnd, HDC hdc) {
 }
 
 static void ApplySettingsFromWindow(HWND hwnd) {
-    int chosen = std::clamp(g_settingsPending, 0, kPresetCount - 1);
-    ApplyResolutionIndex(chosen, true, true);
+    ApplyDisplayMode(g_settingsPendingDisplay == 0 ? 1 : 0, true);
     ApplyDecodeMode(g_settingsPendingDecode, true);
     if (g_hWnd) InvalidateRect(g_hWnd, nullptr, FALSE);
     DestroyWindow(hwnd);
@@ -708,10 +640,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_MOUSEMOVE: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        int opt = -1, dec = -1;
-        int btn = SettingsHitTest(pt, &opt, &dec);
-        if (opt != g_settingsHoverOpt || dec != g_settingsHoverDecode || btn != g_settingsHoverBtn) {
-            g_settingsHoverOpt = opt;
+        int disp = -1, dec = -1;
+        int btn = SettingsHitTest(pt, &disp, &dec);
+        if (disp != g_settingsHoverDisplay || dec != g_settingsHoverDecode || btn != g_settingsHoverBtn) {
+            g_settingsHoverDisplay = disp;
             g_settingsHoverDecode = dec;
             g_settingsHoverBtn = btn;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -726,8 +658,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_MOUSELEAVE:
         g_settingsTracking = false;
-        if (g_settingsHoverOpt != -1 || g_settingsHoverDecode != -1 || g_settingsHoverBtn != 0) {
-            g_settingsHoverOpt = -1;
+        if (g_settingsHoverDisplay != -1 || g_settingsHoverDecode != -1 || g_settingsHoverBtn != 0) {
+            g_settingsHoverDisplay = -1;
             g_settingsHoverDecode = -1;
             g_settingsHoverBtn = 0;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -739,9 +671,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(hwnd, &pt);
-            int opt = -1, dec = -1;
-            int btn = SettingsHitTest(pt, &opt, &dec);
-            if (btn != 0 || opt >= 0 || dec >= 0) {
+            int disp = -1, dec = -1;
+            int btn = SettingsHitTest(pt, &disp, &dec);
+            if (btn != 0 || disp >= 0 || dec >= 0) {
                 SetCursor(LoadCursor(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -750,8 +682,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
     case WM_LBUTTONUP: {
         POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        int opt = -1, dec = -1;
-        int btn = SettingsHitTest(pt, &opt, &dec);
+        int disp = -1, dec = -1;
+        int btn = SettingsHitTest(pt, &disp, &dec);
         if (btn == 1) {
             ApplySettingsFromWindow(hwnd);
             return 0;
@@ -761,11 +693,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         bool changed = false;
-        if (dec >= 0 && dec < 2 && dec != g_settingsPendingDecode) {
-            g_settingsPendingDecode = dec;
+        if (disp >= 0 && disp < 2 && disp != g_settingsPendingDisplay) {
+            g_settingsPendingDisplay = disp;
             changed = true;
-        } else if (opt >= 0 && opt < kPresetCount && opt != g_settingsPending) {
-            g_settingsPending = opt;
+        } else if (dec >= 0 && dec < 2 && dec != g_settingsPendingDecode) {
+            g_settingsPendingDecode = dec;
             changed = true;
         }
         if (changed) InvalidateRect(hwnd, nullptr, FALSE);
@@ -775,19 +707,6 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
         if (wParam == VK_RETURN) { ApplySettingsFromWindow(hwnd); return 0; }
-        if (wParam == VK_UP || wParam == VK_DOWN) {
-            int total = kPresetCount + 2;
-            int sel = g_settingsPending + (g_settingsPendingDecode ? kPresetCount : 0);
-            sel = (sel + (wParam == VK_DOWN ? 1 : total - 1)) % total;
-            if (sel < kPresetCount) {
-                g_settingsPending = sel;
-                g_settingsPendingDecode = 0;
-            } else {
-                g_settingsPendingDecode = sel - kPresetCount;
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
         return 0;
 
     case WM_DPICHANGED: {
@@ -808,7 +727,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_DESTROY:
         g_settingsHwnd = nullptr;
         g_settingsTracking = false;
-        g_settingsHoverOpt = -1;
+        g_settingsHoverDisplay = -1;
         g_settingsHoverDecode = -1;
         g_settingsHoverBtn = 0;
         return 0;
@@ -844,19 +763,20 @@ static void OpenSettingsWindow(HWND parent) {
         registered = true;
     }
 
-    g_settingsPending = std::clamp(g_resIndex, 0, kPresetCount - 1);
     g_settingsPendingDecode = (g_decodeMode == 1) ? 1 : 0;
-    g_settingsHoverOpt = -1;
+    // Display-mode rows are ordered: 0 = HiDPI Retina, 1 = Native display.
+    g_settingsPendingDisplay = (g_hiDpiMode == 1) ? 0 : 1;
+    g_settingsHoverDisplay = -1;
     g_settingsHoverDecode = -1;
     g_settingsHoverBtn = 0;
     g_settingsTracking = false;
-    memset(g_settingsOptRects, 0, sizeof(g_settingsOptRects));
+    memset(g_settingsDisplayRects, 0, sizeof(g_settingsDisplayRects));
     memset(g_settingsDecodeRects, 0, sizeof(g_settingsDecodeRects));
     g_settingsApplyRect = {};
     g_settingsCancelRect = {};
 
     int dpi = GetWindowDpiSafe(parent);
-    RECT rc = { 0, 0, MulDiv(640, dpi, 96), MulDiv(746, dpi, 96) };
+    RECT rc = { 0, 0, MulDiv(640, dpi, 96), MulDiv(576, dpi, 96) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int winW = rc.right - rc.left;
@@ -1319,13 +1239,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_COMMAND: {
         UINT id = LOWORD(wParam);
-        if (id >= IDM_RES_BASE && id < IDM_RES_BASE + (UINT)kPresetCount) {
-            ApplyResolutionIndex((int)(id - IDM_RES_BASE), true, true);
-            if (!(g_server && g_server->GetRenderer()->HasVideo())) {
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
         switch (id) {
         case ID_TRAY_SHOW:
             RestoreMainWindow(hwnd);
@@ -1395,11 +1308,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         SetLogFile(logFile);
     }
 
-    // Command line: --ip=X.X.X.X --pin=NNNN --res=auto|1280x720|... --headless
+    // Command line: --ip=X.X.X.X --pin=NNNN --display=retina|native --decode=hardware|software --headless
     std::string cmdLineIp;
     std::string cmdLinePin;
-    int cmdLineRes = -1;
     int cmdLineDecode = -1;
+    int cmdLineDisplay = -1;
     bool headless = false;
     {
         int argc;
@@ -1411,18 +1324,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
                     cmdLineIp = std::string(arg.begin() + 5, arg.end());
                 } else if (arg.find(L"--pin=") == 0) {
                     cmdLinePin = std::string(arg.begin() + 6, arg.end());
-                } else if (arg.find(L"--res=") == 0) {
-                    std::wstring v = arg.substr(6);
+                } else if (arg.find(L"--display=") == 0) {
+                    std::wstring v = arg.substr(10);
                     for (auto& c : v) c = (wchar_t)towlower(c);
-                    if (v == L"auto") {
-                        cmdLineRes = 0;
-                    } else {
-                        for (int r = 0; r < kPresetCount; r++) {
-                            wchar_t b[32] = {};
-                            swprintf(b, 32, L"%dx%d", kPresets[r].w, kPresets[r].h);
-                            if (v == b) { cmdLineRes = r; break; }
-                        }
-                    }
+                    cmdLineDisplay = (v == L"native") ? 0 : 1;
                 } else if (arg.find(L"--decode=") == 0) {
                     std::wstring v = arg.substr(9);
                     for (auto& c : v) c = (wchar_t)towlower(c);
@@ -1566,13 +1471,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 
     // Load saved video settings (CLI override wins for this launch)
     LoadSettings();
-    if (cmdLineRes >= 0) {
-        g_resIndex = cmdLineRes;
-        LOG_INFO("UI: command line resolution override -> option %d", g_resIndex);
-    }
     if (cmdLineDecode >= 0) {
         g_decodeMode = cmdLineDecode;
         LOG_INFO("UI: command line decode override -> %s", g_decodeMode == 1 ? "software" : "hardware");
+    }
+    if (cmdLineDisplay >= 0) {
+        g_hiDpiMode = cmdLineDisplay;
+        LOG_INFO("UI: command line display override -> %s", g_hiDpiMode == 1 ? "retina" : "native");
     }
 
     // Hide the console window now that interactive setup is done; logs go to winairplay.log
@@ -1629,8 +1534,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         LOG_WARN("Failed to initialize H264 decoder");
     }
 
-    // Apply saved/CLI resolution before showing the window.
-    ApplyResolutionIndex(g_resIndex, false, true);
+    // Apply saved/CLI display geometry before showing the window.
+    ApplyDisplayMode(g_hiDpiMode, false);
 
     ShowWindow(g_hWnd, nCmdShow ? nCmdShow : SW_SHOW);
     UpdateWindow(g_hWnd);
@@ -1694,7 +1599,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         }
         if (now >= nextResPoll) {
             nextResPoll = now + 150;
-            if (g_server && g_resIndex == 0 && !g_fullscreen) {
+            if (g_server && !g_fullscreen) {
                 H264Decoder* dec = g_server->GetDecoder();
                 int sw = dec->GetSourceWidth();
                 int sh = dec->GetSourceHeight();
