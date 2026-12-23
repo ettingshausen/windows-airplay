@@ -8,6 +8,10 @@ endif()
 
 project(WinAirplay VERSION 1.0.0 LANGUAGES C CXX)
 
+if(WIN32)
+    enable_language(RC)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
@@ -28,9 +32,12 @@ set(SOURCES
     third_party/playfair/modified_md5.c
     third_party/playfair/omg_hax.c
     third_party/playfair/sap_hash.c
+    src/winairplay.rc
+    src/winairplay.ico
 )
 
 set(HEADERS
+    src/resource.h
     src/airplay_server.h
     src/mdns_advertiser.h
     src/fairplay.h

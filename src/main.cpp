@@ -4,6 +4,7 @@
 #include "utils.h"
 #include "airplay_server.h"
 #include "mdns_advertiser.h"
+#include "resource.h"
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <iphlpapi.h>
@@ -26,6 +27,10 @@ static AirplayServer* g_server = nullptr;
 static MDNSAdvertiser* g_mdns = nullptr;
 static HINSTANCE g_hInstance = nullptr;
 static HWND g_hWnd = nullptr;
+static HICON g_iconLarge = nullptr;
+static HICON g_iconSmall = nullptr;
+static UINT g_msgTaskbarCreated = 0;
+static bool g_lastVideoActive = false;
 static bool g_running = true;
 static bool g_fullscreen = false;
 static std::string g_localIP = "0.0.0.0";
@@ -72,6 +77,7 @@ static RECT g_settingsCancelRect = {};
 
 // Menu / command IDs
 #define WM_TRAYICON (WM_USER + 100)
+#define WM_APP_REFRESH_WELCOME (WM_APP + 101)
 enum : UINT {
     ID_TRAY_SHOW = 2001,
     IDM_EXIT = 2002,
@@ -85,8 +91,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 static void OpenSettingsWindow(HWND parent);
 static void ToggleFullscreenWindow();
+static void ExitFullscreen();
+static void PresentWelcomePage();
 static void CreateTrayIcon(HWND hwnd);
 static void RemoveTrayIcon(HWND hwnd);
+
+static void LoadAppIcons(HINSTANCE hInst) {
+    int cx = GetSystemMetrics(SM_CXICON);
+    int cy = GetSystemMetrics(SM_CYICON);
+    int sx = GetSystemMetrics(SM_CXSMICON);
+    int sy = GetSystemMetrics(SM_CYSMICON);
+    g_iconLarge = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                    cx, cy, LR_DEFAULTCOLOR);
+    g_iconSmall = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                    sx, sy, LR_DEFAULTCOLOR);
+    if (!g_iconLarge) g_iconLarge = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!g_iconSmall) g_iconSmall = g_iconLarge;
+}
 
 // ---------- Small UI helpers ----------
 static int GetWindowDpiSafe(HWND hwnd) {
@@ -274,8 +295,21 @@ static void ResizeMainWindowToClient(int videoW, int videoH) {
     int x = mm.work.left + (workW - outerW) / 2;
     int y = mm.work.top + (workH - outerH) / 2;
     SetWindowPos(g_hWnd, nullptr, x, y, outerW, outerH, SWP_NOZORDER | SWP_NOACTIVATE);
-    LOG_INFO("UI: window resized for %dx%d video (client %dx%d, outer %dx%d)",
+    LOG_INFO("UI: window fitted to %dx%d (client %dx%d, outer %dx%d)",
              videoW, videoH, clientW, clientH, outerW, outerH);
+}
+
+// Return from mirroring to the idle welcome page after the sender stops.
+static void ReturnToWelcomeScreen() {
+    if (!g_hWnd) return;
+    if (g_fullscreen) ExitFullscreen();
+    g_lastAutoW = 0;
+    g_lastAutoH = 0;
+    ResizeMainWindowToClient(kDefaultWidth, kDefaultHeight);
+    InvalidateRect(g_hWnd, nullptr, FALSE);
+    if (IsWindowVisible(g_hWnd)) UpdateWindow(g_hWnd);
+    PresentWelcomePage();
+    LOG_INFO("UI: returned to welcome screen");
 }
 
 static void ApplyDisplayMode(int mode, bool persist) {
@@ -754,8 +788,8 @@ static void OpenSettingsWindow(HWND parent) {
         sc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         sc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
         sc.lpszClassName = L"WinAirplaySettings";
-        sc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
-        sc.hIconSm = LoadIcon(nullptr, IDI_APPLICATION);
+        sc.hIcon = g_iconLarge;
+        sc.hIconSm = g_iconSmall;
         if (!RegisterClassExW(&sc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
             LOG_WARN("UI: failed to register settings window class (%lu)", GetLastError());
             return;
@@ -808,6 +842,8 @@ static void OpenSettingsWindow(HWND parent) {
     if (FAILED(DwmSetWindowAttribute(g_settingsHwnd, 20, &dark, sizeof(dark)))) {
         DwmSetWindowAttribute(g_settingsHwnd, 19, &dark, sizeof(dark));
     }
+    if (g_iconLarge) SendMessageW(g_settingsHwnd, WM_SETICON, ICON_BIG, (LPARAM)g_iconLarge);
+    if (g_iconSmall) SendMessageW(g_settingsHwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_iconSmall);
     ShowWindow(g_settingsHwnd, SW_SHOW);
     UpdateWindow(g_settingsHwnd);
     SetForegroundWindow(g_settingsHwnd);
@@ -1077,8 +1113,59 @@ static void PaintMainWindow(HWND hwnd, HDC hdc) {
     DeleteObject(fHint);
 }
 
+// Paint the welcome page into a top-down BGRA buffer using the same GDI
+// renderer as the window, so it can be presented through the D3D swap chain.
+static bool RenderWelcomeToBGRA(int width, int height, std::vector<uint8_t>& out) {
+    if (!g_hWnd || width <= 0 || height <= 0) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!mem || !bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        ReleaseDC(nullptr, screen);
+        return false;
+    }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    PaintMainWindow(g_hWnd, mem);
+    GdiFlush();
+    out.resize((size_t)width * height * 4);
+    memcpy(out.data(), bits, out.size());
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(nullptr, screen);
+    return true;
+}
+
+static void PresentWelcomePage() {
+    if (!g_hWnd || !g_server) return;
+    if (g_server->GetRenderer()->HasVideo()) return;
+    RECT cr = {};
+    GetClientRect(g_hWnd, &cr);
+    int w = cr.right - cr.left;
+    int h = cr.bottom - cr.top;
+    if (w <= 0 || h <= 0) return;
+    std::vector<uint8_t> pixels;
+    if (!RenderWelcomeToBGRA(w, h, pixels)) return;
+    g_server->GetRenderer()->PresentImageBGRA(pixels.data(), w, h);
+}
+
 // ---------- Main window procedure ----------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
+        CreateTrayIcon(hwnd);
+        return 0;
+    }
     switch (msg) {
     case WM_CLOSE:
         if (g_fullscreen) {
@@ -1109,9 +1196,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int height = HIWORD(lParam);
             if (width > 0 && height > 0) {
                 g_server->GetRenderer()->Resize(width, height);
-                if (!g_server->GetRenderer()->HasVideo()) InvalidateRect(hwnd, nullptr, FALSE);
+                if (!g_server->GetRenderer()->HasVideo()) {
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    PostMessageW(hwnd, WM_APP_REFRESH_WELCOME, 0, 0);
+                }
             }
         }
+        return 0;
+
+    case WM_SHOWWINDOW:
+        if (wParam && g_server && !g_server->GetRenderer()->HasVideo()) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            PostMessageW(hwnd, WM_APP_REFRESH_WELCOME, 0, 0);
+        }
+        return 0;
+
+    case WM_APP_REFRESH_WELCOME:
+        PresentWelcomePage();
         return 0;
 
     case WM_DPICHANGED: {
@@ -1485,6 +1586,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         ShowWindow(con, SW_HIDE);
     }
 
+    LoadAppIcons(hInstance);
+    g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
     // Create the main window
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(WNDCLASSEXW);
@@ -1494,8 +1598,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"WinAirplay";
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
-    wc.hIconSm = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.hIcon = g_iconLarge;
+    wc.hIconSm = g_iconSmall;
     RegisterClassExW(&wc);
 
     RECT rect = { 0, 0, kDefaultWidth, kDefaultHeight };
@@ -1512,6 +1616,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
         LOG_ERROR("Failed to create window");
         return 1;
     }
+    if (g_iconLarge) SendMessageW(g_hWnd, WM_SETICON, ICON_BIG, (LPARAM)g_iconLarge);
+    if (g_iconSmall) SendMessageW(g_hWnd, WM_SETICON, ICON_SMALL, (LPARAM)g_iconSmall);
 
     // Dark title bar on Windows 10/11
     BOOL darkTitle = TRUE;
@@ -1597,6 +1703,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
             nextPerfLog = now + 2000;
             g_server->LogPerformance();
         }
+        if (g_server && g_hWnd) {
+            bool videoNow = g_server->GetRenderer()->HasVideo();
+            if (videoNow != g_lastVideoActive) {
+                g_lastVideoActive = videoNow;
+                if (!videoNow) ReturnToWelcomeScreen();
+            }
+        }
         if (now >= nextResPoll) {
             nextResPoll = now + 150;
             if (g_server && !g_fullscreen) {
@@ -1627,6 +1740,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
     RemoveTrayIcon(g_hWnd);
     if (g_hWnd && IsWindow(g_hWnd)) DestroyWindow(g_hWnd);
     g_hWnd = nullptr;
+    if (g_iconSmall && g_iconSmall != g_iconLarge) DestroyIcon(g_iconSmall);
+    if (g_iconLarge) DestroyIcon(g_iconLarge);
+    g_iconSmall = g_iconLarge = nullptr;
 
     WSACleanup();
     MFShutdown();
@@ -1644,7 +1760,7 @@ void CreateTrayIcon(HWND hwnd) {
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = g_iconSmall ? g_iconSmall : LoadIcon(nullptr, IDI_APPLICATION);
     wcscpy_s(g_nid.szTip, L"WinAirplay");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }

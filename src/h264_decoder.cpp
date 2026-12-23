@@ -959,6 +959,29 @@ void H264Decoder::PrepareForNewStream() {
     }
 }
 
+void H264Decoder::EndStream() {
+    std::lock_guard<std::mutex> lock(writeMutex_);
+    if (!initialized_) return;
+    framesFed_.store(0);
+    hwFallbackActive_.store(false);
+    ReleaseHardwareDecoderLocked();
+    StopFfmpegLocked();
+    {
+        std::lock_guard<std::mutex> qlock(mutex_);
+        while (!outputQueue_.empty()) {
+            delete outputQueue_.front();
+            outputQueue_.pop_front();
+        }
+    }
+    outWidth_.store(0);
+    outHeight_.store(0);
+    sourceFullRange_.store(true);
+    sourceBt709_.store(true);
+    colorInfoLogged_.store(false);
+    activeHardware_.store(false);
+    LOG_INFO("H264: stream decoder stopped");
+}
+
 DecodedFrame* H264Decoder::GetLatestFrame() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (outputQueue_.empty()) return nullptr;

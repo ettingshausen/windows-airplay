@@ -85,7 +85,7 @@ private:
     std::string HandleFlush(const std::map<std::string, std::string>& headers,
                             int cseq, const std::string& session);
     std::string HandleTeardown(const std::map<std::string, std::string>& headers,
-                               int cseq, const std::string& session);
+                               const std::string& body, int cseq, const std::string& session);
     std::string HandleFPSetup(const std::string& body, int cseq);
     std::string HandleHAPPairing(const std::string& uri, const std::string& body, int cseq,
                                  const std::string& contentType = "");
@@ -136,8 +136,12 @@ private:
     // AirPlay 2 mirroring (separate TCP data stream, type 110)
     bool airplay2Mirroring_ = false;
     SOCKET mirrorListenSock_ = INVALID_SOCKET;
+    SOCKET mirrorClientSock_ = INVALID_SOCKET;
+    std::mutex mirrorSocketMutex_;
+    std::mutex mirrorLifecycleMutex_;
     std::thread mirrorThread_;
     std::atomic<bool> mirrorRunning_{false};
+    std::atomic<bool> mirrorPreserveVideo_{false};
     std::thread presentThread_;
     std::atomic<bool> presentRunning_{false};
     std::mutex presentMutex_;
@@ -170,6 +174,7 @@ private:
     struct sockaddr_in ntpRemote_;
     void StartMirrorListener(uint64_t connId, const uint8_t aesKey[16]);
     void StopMirrorListener();
+    void StopMirrorListenerLocked(bool preserveVideo);
     void MirrorReceiveLoop();
     void StartPresentThread();
     void StopPresentThread();
