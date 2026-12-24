@@ -1089,7 +1089,7 @@ void AirplayServer::HandleClient(SOCKET clientSock, bool isRaop) {
         } else if (req.method == "FLUSH") {
             response = HandleFlush(req.headers, req.cseq, session);
         } else if (req.method == "TEARDOWN") {
-            response = HandleTeardown(req.headers, req.cseq, session);
+            response = HandleTeardown(req.headers, req.body, req.cseq, session);
         } else if (req.method == "POST" && req.uri == "/feedback") {
             // Keep-alive
             response = BuildRTSPResponse(200, req.cseq, session);
@@ -1606,18 +1606,40 @@ void AirplayServer::LogPerformance() {
 }
 
 void AirplayServer::StopMirrorListener() {
+    std::lock_guard<std::mutex> lk(mirrorLifecycleMutex_);
+    StopMirrorListenerLocked(false);
+}
+
+void AirplayServer::StopMirrorListenerLocked(bool preserveVideo) {
+    mirrorPreserveVideo_.store(preserveVideo);
     mirrorRunning_ = false;
+    {
+        std::lock_guard<std::mutex> slk(mirrorSocketMutex_);
+        if (mirrorClientSock_ != INVALID_SOCKET) {
+            // Wake the receive thread; it owns closesocket() for this socket.
+            shutdown(mirrorClientSock_, SD_BOTH);
+        }
+    }
+    // MirrorReceiveLoop polls the listen socket with a 200 ms select timeout.
+    if (mirrorThread_.joinable()) mirrorThread_.join();
     if (mirrorListenSock_ != INVALID_SOCKET) {
         closesocket(mirrorListenSock_);
         mirrorListenSock_ = INVALID_SOCKET;
     }
-    if (mirrorThread_.joinable()) mirrorThread_.join();
+    {
+        std::lock_guard<std::mutex> slk(mirrorSocketMutex_);
+        mirrorClientSock_ = INVALID_SOCKET;
+    }
+    mirrorPreserveVideo_.store(false);
     mirrorDataPort_ = 0;
     mirrorStreamConnId_ = 0;
 }
 
 void AirplayServer::StartMirrorListener(uint64_t connId, const uint8_t aesKey[16]) {
-    StopMirrorListener();
+    std::lock_guard<std::mutex> lk(mirrorLifecycleMutex_);
+    // A new SETUP can replace an old mirror stream (e.g. changing Mac display
+    // mode). Keep the last frame visible until the new stream produces one.
+    StopMirrorListenerLocked(true);
     mirrorStreamConnId_ = connId;
     memcpy(mirrorAudioKey_, aesKey, 16);
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -1638,6 +1660,10 @@ void AirplayServer::StartMirrorListener(uint64_t connId, const uint8_t aesKey[16
     getsockname(s, (struct sockaddr*)&bound, &bl);
     mirrorDataPort_ = ntohs(bound.sin_port);
     mirrorListenSock_ = s;
+    {
+        std::lock_guard<std::mutex> slk(mirrorSocketMutex_);
+        mirrorClientSock_ = INVALID_SOCKET;
+    }
     mirrorRunning_ = true;
     mirrorThread_ = std::thread(&AirplayServer::MirrorReceiveLoop, this);
     LOG_INFO("Mirror: TCP data listener on %s:%u (streamConnectionID=%llu)",
@@ -1657,9 +1683,38 @@ void AirplayServer::MirrorReceiveLoop() {
             if (client != INVALID_SOCKET) break;
         }
     }
-    if (client == INVALID_SOCKET) { LOG_INFO("Mirror: stopped before client connected"); return; }
+    if (client == INVALID_SOCKET) {
+        LOG_INFO("Mirror: stopped before client connected");
+        if (!mirrorPreserveVideo_.load()) {
+            decoder_.EndStream();
+            renderer_.EndVideoStream();
+        }
+        return;
+    }
+    {
+        bool cleanupVideo = false;
+        bool stored = false;
+        {
+            std::lock_guard<std::mutex> slk(mirrorSocketMutex_);
+            if (!mirrorRunning_) {
+                cleanupVideo = !mirrorPreserveVideo_.load();
+            } else {
+                mirrorClientSock_ = client;
+                stored = true;
+            }
+        }
+        if (!stored) {
+            closesocket(client);
+            if (cleanupVideo) {
+                decoder_.EndStream();
+                renderer_.EndVideoStream();
+            }
+            return;
+        }
+    }
     LOG_INFO("Mirror: client connected");
     TuneSocketForLowLatency(client);
+    renderer_.BeginVideoStream();
     renderer_.ClearDecoderTextureCache();
     decoder_.PrepareForNewStream();
     DWORD timeoutMs = 1000;
@@ -1668,6 +1723,12 @@ void AirplayServer::MirrorReceiveLoop() {
     MirrorCtr ctr;
     if (!ctr.Init(mirrorStreamConnId_, mirrorAudioKey_)) {
         LOG_ERROR("Mirror: failed to init AES-CTR");
+        {
+            std::lock_guard<std::mutex> slk(mirrorSocketMutex_);
+            if (mirrorClientSock_ == client) mirrorClientSock_ = INVALID_SOCKET;
+        }
+        decoder_.EndStream();
+        renderer_.EndVideoStream();
         closesocket(client);
         return;
     }
@@ -1799,6 +1860,14 @@ void AirplayServer::MirrorReceiveLoop() {
     LOG_INFO("Mirror: stream ended: %llu packets, %llu video packets, %llu invalid NAL payloads, %zu bytes dumped",
              (unsigned long long)packetCount, (unsigned long long)videoPackets,
              (unsigned long long)invalidNals, dumped);
+    {
+        std::lock_guard<std::mutex> slk(mirrorSocketMutex_);
+        if (mirrorClientSock_ == client) mirrorClientSock_ = INVALID_SOCKET;
+    }
+    decoder_.EndStream();
+    if (!mirrorPreserveVideo_.load()) {
+        renderer_.EndVideoStream();
+    }
     closesocket(client);
     LOG_INFO("Mirror: receive thread exiting");
 }
@@ -2018,14 +2087,52 @@ std::string AirplayServer::HandleFlush(const std::map<std::string, std::string>&
 }
 
 std::string AirplayServer::HandleTeardown(const std::map<std::string, std::string>& headers,
-                                           int cseq, const std::string& session) {
-    LOG_INFO("TEARDOWN");
+                                           const std::string& body, int cseq,
+                                           const std::string& session) {
+    (void)headers;
+    LOG_INFO("TEARDOWN (%zu bytes body)", body.size());
+
+    // AirPlay 2 streams carry a binary plist naming the torn-down stream
+    // types. A type 96-only teardown leaves an active mirror stream alone;
+    // a type 110 (mirroring) teardown or an empty/legacy body ends video.
+    bool stopMirror = body.empty();
+    if (!body.empty()) {
+        BPlistValue root;
+        if (ParseBinaryPlist((const uint8_t*)body.data(), body.size(), root) &&
+            root.type == BPlistValue::Dict) {
+            const BPlistValue* streams = root.Get("streams");
+            if (streams && streams->type == BPlistValue::Array) {
+                bool hasAny = false, hasMirror = false;
+                for (auto& sv : streams->array) {
+                    if (sv.type != BPlistValue::Dict) continue;
+                    const BPlistValue* tv = sv.Get("type");
+                    if (tv && tv->type == BPlistValue::Int) {
+                        hasAny = true;
+                        if (tv->i == 110) hasMirror = true;
+                    }
+                }
+                stopMirror = hasMirror || !hasAny;
+            } else {
+                stopMirror = true;
+            }
+        } else {
+            stopMirror = true;
+        }
+    }
+
+    if (stopMirror) {
+        LOG_INFO("TEARDOWN: ending screen mirroring stream");
+        StopMirrorListener();
+    } else {
+        LOG_INFO("TEARDOWN: non-mirroring stream only, video stays active");
+    }
     streamStarted_ = false;
     return BuildRTSPResponse(200, cseq, session);
 }
 
 void AirplayServer::ProcessVideoStream(SOCKET sock) {
     LOG_INFO("Processing video stream (blocking mode)...");
+    renderer_.BeginVideoStream();
 
     uint8_t headerBuf[128];
     int frameCount = 0;
@@ -2098,7 +2205,7 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
             DWORD written = 0;
             WriteFile(hFile, h264Accum.data(), (DWORD)h264Accum.size(), &written, nullptr);
             CloseHandle(hFile);
-            LOG_INFO("Video: Wrote %zu bytes to temp H.264 file", written);
+            LOG_INFO("Video: Wrote %lu bytes to temp H.264 file", (unsigned long)written);
 
             // Convert to MP4 using FFmpeg
             char cmd[1024];
@@ -2174,6 +2281,7 @@ void AirplayServer::ProcessVideoStream(SOCKET sock) {
 
     LOG_INFO("Video stream complete: %d chunks, %zu bytes, %d frames decoded",
              frameCount, h264Accum.size(), framesDecoded);
+    renderer_.EndVideoStream();
 }
 
 // Generate /info (and /server-info) response as a binary plist.

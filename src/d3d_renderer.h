@@ -28,6 +28,15 @@ public:
     // Source NV12 color properties from the H.264 SPS (range + YUV matrix).
     void SetSourceColorSpace(bool fullRange, bool bt709);
 
+    // Stream lifecycle: gate presentation so stale queued frames cannot
+    // reappear after the sender stops, and reset the visible video state.
+    void BeginVideoStream();
+    void EndVideoStream();
+
+    // Present a CPU-rendered BGRA image (the welcome page) through the swap
+    // chain so it replaces the last composed video frame reliably.
+    void PresentImageBGRA(const uint8_t* pixels, int width, int height);
+
     // Release cached SRVs for hardware decoder textures (on stream end).
     void ClearDecoderTextureCache();
 
@@ -47,6 +56,8 @@ public:
     void Shutdown();
 
 private:
+    bool CreateSwapChainLocked();
+    void ReleaseSwapChainLocked();
     HRESULT CreateRenderTargetResources();
     void ReleaseRenderTargetResources();
     HRESULT CreateNV12Texture(int width, int height);
@@ -100,9 +111,14 @@ private:
     ID3D11SamplerState* sampler_ = nullptr;
     ID3D11VertexShader* vertexShader_ = nullptr;
     ID3D11PixelShader* pixelShader_ = nullptr;
+    ID3D11PixelShader* imageShader_ = nullptr;
     ID3D11InputLayout* inputLayout_ = nullptr;
     ID3D11Buffer* vertexBuffer_ = nullptr;
     ID3D11Buffer* cropCB_ = nullptr;
+    ID3D11Texture2D* imageTexture_ = nullptr;
+    ID3D11ShaderResourceView* imageSRV_ = nullptr;
+    int imageWidth_ = 0;
+    int imageHeight_ = 0;
 
     int windowWidth_ = 0;
     int windowHeight_ = 0;
@@ -112,6 +128,7 @@ private:
     HWND hwnd_ = nullptr;
     std::atomic<bool> sourceFullRange_{true};
     std::atomic<bool> sourceBt709_{true};
+    std::atomic<bool> streamActive_{false};
     std::mutex renderMutex_;
     std::atomic<bool> videoActive_{false};
 };

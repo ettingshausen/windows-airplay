@@ -70,6 +70,10 @@ public:
     // Reset per-connection state; hardware retries and pending mode changes apply.
     void PrepareForNewStream();
 
+    // Tear down the decoder when a sender stops mirroring so no stale frames
+    // remain queued and the next session starts from a clean state.
+    void EndStream();
+
     // Initialize the H.264 decoder
     // Pass a D3D11 device for hardware decoding (can be nullptr for software)
     bool Initialize(ID3D11Device* d3dDevice = nullptr);

@@ -65,6 +65,16 @@ float4 main(float4 pos : SV_POSITION, float2 tex : TEXCOORD) : SV_TARGET {
 }
 )";
 
+// BGRA texture present (welcome screen drawn by GDI into a DIB).
+static const char kImagePixelShader[] = R"(
+Texture2D<float4> tex : register(t0);
+SamplerState samp : register(s0);
+
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {
+    return float4(tex.Sample(samp, uv).rgb, 1.0);
+}
+)";
+
 struct Vertex {
     float x, y, z;
     float u, v;
@@ -125,45 +135,6 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
         LOG_INFO("Renderer: D3D11 video processor ready for zero-copy hardware decode");
     }
 
-    // Get DXGI device
-    IDXGIDevice1* dxgiDevice = nullptr;
-    hr = device_->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
-    if (FAILED(hr)) return false;
-
-    // Get DXGI adapter
-    IDXGIAdapter* dxgiAdapter = nullptr;
-    hr = dxgiDevice->GetAdapter(&dxgiAdapter);
-    dxgiDevice->SetMaximumFrameLatency(2);
-    dxgiDevice->Release();
-    if (FAILED(hr)) return false;
-
-    // Get DXGI factory
-    IDXGIFactory2* dxgiFactory = nullptr;
-    hr = dxgiAdapter->GetParent(IID_PPV_ARGS(&dxgiFactory));
-    dxgiAdapter->Release();
-    if (FAILED(hr)) return false;
-
-    // Create swap chain
-    DXGI_SWAP_CHAIN_DESC1 scDesc = {};
-    scDesc.Width = width;
-    scDesc.Height = height;
-    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    scDesc.SampleDesc.Count = 1;
-    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.BufferCount = 3;
-    scDesc.Scaling = DXGI_SCALING_STRETCH;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-
-    hr = dxgiFactory->CreateSwapChainForHwnd(
-        device_, hwnd, &scDesc, nullptr, nullptr, &swapChain_);
-    dxgiFactory->Release();
-
-    if (FAILED(hr)) {
-        LOG_ERROR("CreateSwapChain failed: 0x%08X", hr);
-        return false;
-    }
-
     // Create shaders
     ID3DBlob* vsBlob = nullptr;
     ID3DBlob* psBlob = nullptr;
@@ -189,6 +160,18 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
 
     hr = device_->CreatePixelShader(psBlob->GetBufferPointer(),
         psBlob->GetBufferSize(), nullptr, &pixelShader_);
+    if (FAILED(hr)) return false;
+
+    ID3DBlob* imgBlob = nullptr;
+    hr = D3DCompile(kImagePixelShader, strlen(kImagePixelShader), "PSImage",
+        nullptr, nullptr, "main", "ps_4_0", 0, 0, &imgBlob, &errorBlob);
+    if (FAILED(hr)) {
+        LOG_ERROR("Image pixel shader compile failed");
+        return false;
+    }
+    hr = device_->CreatePixelShader(imgBlob->GetBufferPointer(),
+        imgBlob->GetBufferSize(), nullptr, &imageShader_);
+    imgBlob->Release();
     if (FAILED(hr)) return false;
 
     // Create input layout
@@ -239,8 +222,68 @@ bool D3DRenderer::Initialize(HWND hwnd, int width, int height) {
     sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
     hr = device_->CreateSamplerState(&sampDesc, &sampler_);
 
-    // Create render target
-    return SUCCEEDED(CreateRenderTargetResources());
+    // Create swap chain and initial render target
+    return CreateSwapChainLocked();
+}
+
+bool D3DRenderer::CreateSwapChainLocked() {
+    if (!device_ || !hwnd_ || windowWidth_ <= 0 || windowHeight_ <= 0) return false;
+    IDXGIDevice1* dxgiDevice = nullptr;
+    HRESULT hr = device_->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+    if (FAILED(hr)) return false;
+
+    IDXGIAdapter* dxgiAdapter = nullptr;
+    hr = dxgiDevice->GetAdapter(&dxgiAdapter);
+    dxgiDevice->SetMaximumFrameLatency(2);
+    dxgiDevice->Release();
+    if (FAILED(hr)) return false;
+
+    IDXGIFactory2* dxgiFactory = nullptr;
+    hr = dxgiAdapter->GetParent(IID_PPV_ARGS(&dxgiFactory));
+    dxgiAdapter->Release();
+    if (FAILED(hr)) return false;
+
+    DXGI_SWAP_CHAIN_DESC1 scDesc = {};
+    scDesc.Width = (UINT)windowWidth_;
+    scDesc.Height = (UINT)windowHeight_;
+    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scDesc.SampleDesc.Count = 1;
+    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scDesc.BufferCount = 3;
+    scDesc.Scaling = DXGI_SCALING_STRETCH;
+    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+    hr = dxgiFactory->CreateSwapChainForHwnd(
+        device_, hwnd_, &scDesc, nullptr, nullptr, &swapChain_);
+    dxgiFactory->Release();
+    if (FAILED(hr) || !swapChain_) {
+        swapChain_ = nullptr;
+        LOG_ERROR("CreateSwapChain failed: 0x%08X", hr);
+        return false;
+    }
+    hr = CreateRenderTargetResources();
+    if (FAILED(hr)) {
+        LOG_ERROR("Renderer: create render target failed: 0x%08X", hr);
+        swapChain_->Release();
+        swapChain_ = nullptr;
+        return false;
+    }
+    LOG_INFO("Renderer: swap chain ready (%dx%d)", windowWidth_, windowHeight_);
+    return true;
+}
+
+void D3DRenderer::ReleaseSwapChainLocked() {
+    ReleaseVideoProcessorLocked();
+    ReleaseRenderTargetResources();
+    if (context_) {
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->Flush();
+    }
+    if (swapChain_) {
+        swapChain_->Release();
+        swapChain_ = nullptr;
+    }
 }
 
 HRESULT D3DRenderer::CreateRenderTargetResources() {
@@ -362,6 +405,7 @@ void D3DRenderer::PresentFrame(const uint8_t* yuvData, int width, int height) {
     std::lock_guard<std::mutex> lock(renderMutex_);
     if (!device_ || !context_ || !swapChain_ || !rtv_ || !yuvData || width <= 0 || height <= 0) return;
     if (windowWidth_ <= 0 || windowHeight_ <= 0) return;
+    if (!streamActive_.load()) return;
 
     if (width != videoWidth_ || height != videoHeight_) {
         CreateNV12Texture(width, height);
@@ -595,10 +639,112 @@ void D3DRenderer::SetSourceColorSpace(bool fullRange, bool bt709) {
     sourceBt709_.store(bt709);
 }
 
+void D3DRenderer::BeginVideoStream() {
+    std::lock_guard<std::mutex> lock(renderMutex_);
+    if (!swapChain_ && !CreateSwapChainLocked()) {
+        LOG_ERROR("Renderer: failed to create swap chain for video stream");
+    }
+    streamActive_.store(true);
+}
+
+void D3DRenderer::EndVideoStream() {
+    std::lock_guard<std::mutex> lock(renderMutex_);
+    streamActive_.store(false);
+    videoActive_.store(false);
+    ClearDecoderTextureCacheLocked();
+    // Flip-model swap chains keep their last presented frame composed over
+    // the HWND even after Present() stops. Release the chain so the welcome
+    // screen can replace it; PresentImageBGRA / the next stream recreates it.
+    ReleaseSwapChainLocked();
+}
+
+void D3DRenderer::PresentImageBGRA(const uint8_t* pixels, int width, int height) {
+    std::lock_guard<std::mutex> lock(renderMutex_);
+    if (!device_ || !context_ || !hwnd_ || !imageShader_ || !pixels ||
+        width <= 0 || height <= 0) return;
+    if (!swapChain_ && !CreateSwapChainLocked()) return;
+    if (!rtv_ || windowWidth_ <= 0 || windowHeight_ <= 0) return;
+
+    if (width != imageWidth_ || height != imageHeight_ || !imageTexture_ || !imageSRV_) {
+        if (imageSRV_) { imageSRV_->Release(); imageSRV_ = nullptr; }
+        if (imageTexture_) { imageTexture_->Release(); imageTexture_ = nullptr; }
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = (UINT)width;
+        td.Height = (UINT)height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DYNAMIC;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &imageTexture_);
+        if (FAILED(hr) || !imageTexture_) {
+            LOG_ERROR("Renderer: welcome texture failed: 0x%08X", hr);
+            if (imageTexture_) { imageTexture_->Release(); imageTexture_ = nullptr; }
+            return;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MostDetailedMip = 0;
+        sd.Texture2D.MipLevels = 1;
+        hr = device_->CreateShaderResourceView(imageTexture_, &sd, &imageSRV_);
+        if (FAILED(hr) || !imageSRV_) {
+            LOG_ERROR("Renderer: welcome SRV failed: 0x%08X", hr);
+            imageTexture_->Release(); imageTexture_ = nullptr;
+            if (imageSRV_) { imageSRV_->Release(); imageSRV_ = nullptr; }
+            return;
+        }
+        imageWidth_ = width;
+        imageHeight_ = height;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    HRESULT hr = context_->Map(imageTexture_, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr)) return;
+    const size_t rowBytes = (size_t)width * 4;
+    for (int y = 0; y < height; y++) {
+        memcpy((uint8_t*)mapped.pData + (size_t)y * mapped.RowPitch,
+               pixels + (size_t)y * rowBytes, rowBytes);
+    }
+    context_->Unmap(imageTexture_, 0);
+
+    if (!streamActive_.load()) videoActive_.store(false);
+
+    float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    context_->ClearRenderTargetView(rtv_, black);
+    D3D11_VIEWPORT vp = {};
+    vp.TopLeftX = 0;
+    vp.TopLeftY = 0;
+    vp.Width = (float)windowWidth_;
+    vp.Height = (float)windowHeight_;
+    vp.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &vp);
+    context_->OMSetRenderTargets(1, &rtv_, nullptr);
+    context_->IASetInputLayout(inputLayout_);
+    context_->VSSetShader(vertexShader_, nullptr, 0);
+    context_->PSSetShader(imageShader_, nullptr, 0);
+    context_->PSSetSamplers(0, 1, &sampler_);
+    context_->PSSetShaderResources(0, 1, &imageSRV_);
+    UINT stride = sizeof(Vertex);
+    UINT offset = 0;
+    context_->IASetVertexBuffers(0, 1, &vertexBuffer_, &stride, &offset);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context_->Draw(4, 0);
+    hr = swapChain_->Present(0, 0);
+    static std::atomic<int> welcomeLogs{0};
+    if (welcomeLogs.fetch_add(1) < 3) {
+        LOG_INFO("Renderer: welcome page presented via D3D (%dx%d, hr=0x%08X)",
+                 width, height, (unsigned)hr);
+    }
+}
+
 void D3DRenderer::PresentTexture(ID3D11Texture2D* texture, UINT subresource, int width, int height) {
     std::lock_guard<std::mutex> lock(renderMutex_);
     if (!device_ || !context_ || !swapChain_ || !rtv_ || !texture ||
         width <= 0 || height <= 0 || windowWidth_ <= 0 || windowHeight_ <= 0) return;
+    if (!streamActive_.load()) return;
 
     D3D11_TEXTURE2D_DESC td = {};
     texture->GetDesc(&td);
@@ -737,6 +883,9 @@ void D3DRenderer::Shutdown() {
     if (inputLayout_) { inputLayout_->Release(); inputLayout_ = nullptr; }
     if (vertexBuffer_) { vertexBuffer_->Release(); vertexBuffer_ = nullptr; }
     if (pixelShader_) { pixelShader_->Release(); pixelShader_ = nullptr; }
+    if (imageShader_) { imageShader_->Release(); imageShader_ = nullptr; }
+    if (imageSRV_) { imageSRV_->Release(); imageSRV_ = nullptr; }
+    if (imageTexture_) { imageTexture_->Release(); imageTexture_ = nullptr; }
     if (vertexShader_) { vertexShader_->Release(); vertexShader_ = nullptr; }
     if (swapChain_) { swapChain_->Release(); swapChain_ = nullptr; }
     if (context_) { context_->Release(); context_ = nullptr; }
