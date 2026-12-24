@@ -78,6 +78,9 @@ static RECT g_settingsCancelRect = {};
 // Menu / command IDs
 #define WM_TRAYICON (WM_USER + 100)
 #define WM_APP_REFRESH_WELCOME (WM_APP + 101)
+#define IDT_CURSOR_HIDE 1
+static const UINT kCursorHideDelayMs = 5000;
+static bool g_cursorHidden = false;
 enum : UINT {
     ID_TRAY_SHOW = 2001,
     IDM_EXIT = 2002,
@@ -344,6 +347,32 @@ static void ApplyDecodeMode(int mode, bool persist) {
     if (g_hWnd) InvalidateRect(g_hWnd, nullptr, FALSE);
 }
 
+// Fullscreen cursor auto-hide: keep the local pointer out of the way of the
+// mirrored Mac cursor once the user has stopped moving it for 5 seconds.
+static void CancelCursorHideTimer(HWND hwnd, bool restoreCursor) {
+    if (!hwnd) return;
+    KillTimer(hwnd, IDT_CURSOR_HIDE);
+    if (g_cursorHidden) {
+        g_cursorHidden = false;
+        if (restoreCursor) SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    }
+}
+
+static void ResetCursorHideTimer(HWND hwnd) {
+    if (!g_fullscreen || !hwnd) return;
+    SetTimer(hwnd, IDT_CURSOR_HIDE, kCursorHideDelayMs, nullptr);
+}
+
+static void RevealFullscreenCursor(HWND hwnd) {
+    if (!g_fullscreen || !hwnd) return;
+    if (g_cursorHidden) {
+        g_cursorHidden = false;
+        SetCursor(LoadCursor(nullptr, IDC_ARROW));
+        LOG_INFO("UI: fullscreen cursor revealed");
+    }
+    SetTimer(hwnd, IDT_CURSOR_HIDE, kCursorHideDelayMs, nullptr);
+}
+
 static void EnterFullscreen() {
     if (g_fullscreen || !g_hWnd) return;
     MonitorMetrics mm;
@@ -366,12 +395,15 @@ static void EnterFullscreen() {
     SetWindowPos(g_hWnd, HWND_TOP, mm.rect.left, mm.rect.top, w, h,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     SetForegroundWindow(g_hWnd);
+    g_cursorHidden = false;
+    ResetCursorHideTimer(g_hWnd);
     LOG_INFO("UI: fullscreen %dx%d, display mode %dx%d", w, h, mm.modeW, mm.modeH);
 }
 
 static void ExitFullscreen() {
     if (!g_fullscreen || !g_hWnd) return;
     g_fullscreen = false;
+    CancelCursorHideTimer(g_hWnd, true);
     SetWindowLongPtrW(g_hWnd, GWL_STYLE, g_windowedStyle);
     SetWindowLongPtrW(g_hWnd, GWL_EXSTYLE, g_windowedExStyle);
 
@@ -428,10 +460,12 @@ static void ShowAppMenu(HWND hwnd, POINT pt, bool fromTray) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Exit WinAirplay");
     if (pt.x == 0 && pt.y == 0) GetCursorPos(&pt);
+    if (g_fullscreen) CancelCursorHideTimer(hwnd, true);
     SetForegroundWindow(hwnd);
     int cmd = (int)TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                                   pt.x, pt.y, 0, hwnd, nullptr);
     DestroyMenu(menu);
+    if (g_fullscreen) ResetCursorHideTimer(hwnd);
     if (cmd) SendMessageW(hwnd, WM_COMMAND, (WPARAM)cmd, 0);
     PostMessageW(hwnd, WM_NULL, 0, 0);
 }
@@ -1262,9 +1296,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         break;
 
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) == WA_INACTIVE) {
+            CancelCursorHideTimer(hwnd, true);
+        } else if (g_fullscreen) {
+            RevealFullscreenCursor(hwnd);
+        }
+        return 0;
+
     case WM_MOUSEMOVE: {
+        if (g_fullscreen) RevealFullscreenCursor(hwnd);
         bool video = g_server && g_server->GetRenderer()->HasVideo();
-        if (!video) {
+        if (!video && !g_fullscreen) {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             bool hover = PtInRect(&g_mainSettingsRect, pt) != FALSE;
             if (hover != g_mainSettingsHover) {
@@ -1291,6 +1334,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_SETCURSOR:
+        if (g_fullscreen && LOWORD(lParam) == HTCLIENT) {
+            SetCursor(g_cursorHidden ? nullptr : LoadCursor(nullptr, IDC_ARROW));
+            return TRUE;
+        }
         if (LOWORD(lParam) == HTCLIENT && !g_fullscreen &&
             !(g_server && g_server->GetRenderer()->HasVideo())) {
             POINT pt;
@@ -1303,7 +1350,40 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
 
+    case WM_TIMER:
+        if (wParam == IDT_CURSOR_HIDE) {
+            KillTimer(hwnd, IDT_CURSOR_HIDE);
+            if (g_fullscreen && !g_cursorHidden) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                RECT cr;
+                GetClientRect(hwnd, &cr);
+                if (PtInRect(&cr, pt)) {
+                    g_cursorHidden = true;
+                    SetCursor(nullptr);
+                    LOG_INFO("UI: fullscreen cursor hidden after 5s idle");
+                }
+            }
+            return 0;
+        }
+        break;
+
+    case WM_LBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+        if (g_fullscreen) RevealFullscreenCursor(hwnd);
+        break;
+
+    case WM_MBUTTONUP:
+    case WM_RBUTTONUP:
+        if (g_fullscreen) RevealFullscreenCursor(hwnd);
+        break;
+
     case WM_LBUTTONUP:
+        if (g_fullscreen) RevealFullscreenCursor(hwnd);
         if (!(g_server && g_server->GetRenderer()->HasVideo())) {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             if (PtInRect(&g_mainSettingsRect, pt)) {
@@ -1314,6 +1394,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
 
     case WM_LBUTTONDBLCLK:
+        if (g_fullscreen) RevealFullscreenCursor(hwnd);
         if (g_server && g_server->GetRenderer()->HasVideo()) {
             ToggleFullscreenWindow();
         }
